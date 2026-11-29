@@ -204,7 +204,7 @@ intersection, so it never counts towards the independent quorum.
 
 Public witnesses add cosignatures but don't count towards the threshold. The list and the
 threshold ship in the client build and change only with a client release, as KyVerify's
-witness keys do (`kyverify:` §1). A `kt.Policy` check refuses any policy whose accepted
+witness keys do (`kyverify:` §1). A `Policy` check refuses any policy whose accepted
 non-staff signer sets don't all pairwise intersect (§14).
 
 ### Changing the witness list
@@ -216,12 +216,19 @@ for new ones. No witness signs both forks, and both sets of clients accept. So:
 
 - **Every pinned policy has an expiry**, `not_after`, at most 13 months after its release. A
   client past it accepts no checkpoint for first sights or new wraps and asks for an update.
-  It keeps decrypting what it holds. This is the enforced retirement: once a policy has
-  expired, no client still accepts it.
+  It keeps decrypting what it holds. "Past" is judged by the client's clock **and** by the
+  cosignatures: a cosignature timestamped after `not_after` never counts toward that policy.
+  An honest witness timestamps honestly, so a client whose clock is wrong still can't accept
+  an expired policy's quorum. This is the enforced retirement: once a policy has expired, no
+  client still accepts it.
 - **A new policy must intersect every policy that hasn't expired.** Every accepted non-staff
   signer set of the new policy shares a witness with every accepted set of each older,
-  unexpired policy. The policy history is a file in `ky-transparency`; its CI runs
-  `kt.CheckTransition` over every pair of unexpired policies and fails the release otherwise.
+  unexpired policy. The policy history is a public file in `ky-transparency`; its CI runs
+  `CheckTransition` over every pair of unexpired policies and fails the release otherwise.
+  Each client release manifest names its policy's hash, and KyVerify logs that manifest in
+  Sigsum (`kyverify:` §1), so a release that skips the check is public. Each auditing witness
+  also runs `CheckTransition` on the history at start and refuses to cosign for a cell whose
+  history fails it.
 - **To grow, require the old quorum as well.** From "W1" to "2 of W1, W2, W3", the first new
   release requires W1 *and* 2 of the three. When every "W1" release has expired, a later
   release drops the extra W1 requirement. Removing a witness works the same way in reverse:
@@ -533,7 +540,9 @@ map_proof, epoch, epoch_proof, checkpoint, consistency}`.
 
 1. **`ky-transparency` core** (Q1, Q2): the sparse Merkle map and the epoch log, with
    inclusion, absence and consistency proofs and their verifiers, standard library only, and
-   test vectors. Then `cmd/kt-witness` with the audit check, and the ky-primitives `kt`
+   test vectors; and the witness policy (`Policy`, `CheckTransition`, the `not_after` rule)
+   with the intersection and transition tests below. No client pins a policy before this
+   check exists. Then `cmd/kt-witness` with the audit check, and the ky-primitives `kt`
    client package and pqwasm exports in §13, held to the same vectors.
 2. **The KT log service** (Q1): submit, epochs, map storage in the cell's PostgreSQL, checkpoint
    signing, cosignature collection, the static copy, Cells refusals.
@@ -553,12 +562,13 @@ Each rule gets a test that fails with its check removed:
 - **Threshold:** a checkpoint without a non-staff majority, with a stale cosignature, or with an
   unpinned witness key is refused for a first sight.
 - **Quorum intersection:** for each policy the clients ship, a test lists every accepted set of
-  non-staff cosigners and asserts that every pair shares one. `kt.Policy` refuses "Zentri plus
+  non-staff cosigners and asserts that every pair shares one. `Policy` refuses "Zentri plus
   any one of two". With two pinned non-staff witnesses, a checkpoint cosigned by Zentri and only
   one of them is refused.
-- **Policy transitions:** `kt.CheckTransition` refuses moving from "W1" to "2 of W1, W2, W3"
+- **Policy transitions:** `CheckTransition` refuses moving from "W1" to "2 of W1, W2, W3"
   while the "W1" policy hasn't expired, and accepts "W1 and 2 of W1, W2, W3". A client past
-  its policy's `not_after` accepts no checkpoint for a first sight or a new wrap.
+  its policy's `not_after` accepts no checkpoint for a first sight or a new wrap, and a
+  cosignature timestamped after `not_after` doesn't count, whatever the client's clock says.
 - **Rollback:** a checkpoint smaller than the client's, or an epoch older than the checkpoint's
   newest, is refused.
 - **Wrong label:** a statement whose fields hash to another label, or a proof for another label,
