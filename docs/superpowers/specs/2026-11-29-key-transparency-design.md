@@ -148,13 +148,14 @@ Key Steward spec uses the same rule for its `retire` (`steward:` §10).
 ### The map and the log
 
 - **Map:** a sparse Merkle tree of depth 256 over labels, SHA-256, with domain-separated leaf
-  and node hashes and a fixed empty-subtree hash. Proofs carry only non-empty siblings plus a
-  bitmap. A proof of absence is the same shape, ending at an empty node or at another label's
-  leaf. A leaf hashes `version ‖ statement hash`.
+  and node hashes and a fixed empty-subtree hash. A leaf sits at the shortest prefix of its
+  label that no other label shares, so the leaf hashes `label ‖ version ‖ statement hash`.
+  Proofs carry only non-empty siblings plus a bitmap. A proof of absence is the same shape,
+  ending at an empty node or at another label's leaf whose label shares the path.
 - **Epochs:** one map root per epoch, at most one change per label per epoch (the log queues
   the rest). Recommended interval: 60 seconds, skipped when nothing changed (Q5).
 - **Epoch log:** an RFC 6962 tree whose leaf `n` is
-  `SHA-256("ky-kt/epoch/v1" ‖ cell ‖ n ‖ map root ‖ time)`. Its checkpoint is a C2SP signed
+  `SHA-256("ky-kt/epoch/v1" ‖ 0x00 ‖ cell ‖ 0x00 ‖ n ‖ map root ‖ time)`. Its checkpoint is a C2SP signed
   note. The origin line names the cell, for example `kt.zentri.me/us-east-2`.
 - **Signatures on the checkpoint:** the log signs with Ed25519, as C2SP witnesses expect, and
   with `hybridsig`. Clients require both. Witness cosignatures are Ed25519 (`tlog-cosignature`
