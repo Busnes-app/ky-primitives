@@ -219,9 +219,8 @@ for new ones. No witness signs both forks, and both sets of clients accept. So:
   client past it accepts no checkpoint for first sights or new wraps and asks for an update.
   It keeps decrypting what it holds. "Past" is judged by the client's clock **and** by the
   cosignatures: a cosignature timestamped after `not_after` never counts toward that policy.
-  An honest witness timestamps honestly, so a client whose clock is wrong still can't accept
-  an expired policy's quorum. This is the enforced retirement: once a policy has expired, no
-  client still accepts it.
+  This prevents newly issued honest cosignatures from reviving a retired policy. Rejecting
+  replayed, previously valid checkpoints still requires an accurate client clock.
 - **A new policy must intersect every policy that hasn't expired.** Every accepted non-staff
   signer set of the new policy shares a witness with every accepted set of each older,
   unexpired policy. The policy history is a public file in `ky-transparency`; its CI runs
@@ -313,13 +312,14 @@ from the statement's own fields; the map proof; that the leaf's hash is the stat
 its version the statement's version; the statement's signature. Then the app's own checks run,
 unchanged.
 
-**Freshness.** For a first sight, the checkpoint's newest qualifying cosignature must be at most
-**10 minutes** old. For a key already pinned, a new wrap (a new Megolm session share, a new
-notebook envelope, a vault wrap) needs a check against a checkpoint at most **24 hours** old, so
-a rotation away from a compromised key reaches every sender within a day (Q5). Cosignatures
-are refreshed every minute even when no epoch is added, so freshness doesn't need new epochs.
-Clients fetch the newest cosigned checkpoint from the app and from a static URL apart from the
-app servers (object storage behind a CDN), and use the newer one.
+**Freshness.** Discard each cosignature outside the freshness window before checking the
+threshold. The remaining signatures must include Zentri's witness and satisfy every required
+independent quorum. The window is **10 minutes** for a first sight and **24 hours** for a new
+wrap to a pinned key (a new Megolm session share, notebook envelope, or vault wrap). A fresh
+signature from Zentri never makes up for a stale independent quorum. Reject future timestamps
+and apply the policy expiry checks in §6 as well. Witnesses refresh their cosignatures every
+minute even when no epoch is added. Clients fetch from the app and from a static URL apart
+from the app servers, and use the newest checkpoint that passes these checks.
 
 **The pin.** A client pins `(label, version, statement hash)`, not just a fingerprint. A higher
 version later must come with every statement in between. A `rotate` signed by the pinned key is
@@ -560,8 +560,9 @@ Each rule gets a test that fails with its check removed:
 
 - **Split view:** two checkpoints of one size with different roots, each log-signed: a client
   holding one refuses the other and blocks wraps. A witness cosigns only one of them.
-- **Threshold:** a checkpoint without a non-staff majority, with a stale cosignature, or with an
-  unpinned witness key is refused for a first sight.
+- **Threshold:** a checkpoint without a qualifying non-staff majority is refused. Unpinned
+  keys cannot count. A fresh staff cosignature and a stale independent quorum fail for both
+  first sights and new wraps.
 - **Quorum intersection:** for each policy the clients ship, a test lists every accepted set of
   non-staff cosigners and asserts that every pair shares one. `Policy` refuses "Zentri plus
   any one of two". With two pinned non-staff witnesses, a checkpoint cosigned by Zentri and only
