@@ -169,13 +169,15 @@ Key Steward spec uses the same rule for its `retire` (`steward:` §10).
 
 - **Every witness** (C2SP `tlog-witness`): the new checkpoint is signed by the pinned log key,
   and a consistency proof shows it extends the last one it cosigned. It cosigns with a fresh
-  timestamp. It never cosigns two checkpoints of the same size with different roots. So a
-  split view needs every witness in the client's threshold to misbehave.
+  timestamp. It never cosigns two checkpoints of the same size with different roots. So two
+  conflicting checkpoints can both pass a client's threshold only if some witness that both
+  cosigner sets share has misbehaved. The threshold below is built so that every such shared
+  witness is an independent one.
 - **An auditing witness** also fetches the epoch's change set from the log: each changed label
   with its old and new leaf, and the proofs for both. It checks that the new root follows from
   the old one by exactly those changes, that no label disappeared, that a new label starts at
-  version 1, and that each changed version went up by exactly one. Only then does it cosign. This holds for every label,
-  including users whose devices are all offline.
+  version 1, and that each changed version went up by exactly one. Only then does it cosign.
+  This holds for every label, including users whose devices are all offline.
 
 The auditing witness is a small program in ky-primitives, `cmd/kt-witness`, so that a party
 outside Zentri can build it from a short, tagged, public source. It keeps its state and key
@@ -187,30 +189,45 @@ Clients pin, in their build, the log keys and the witness keys of each hosted ce
 
 - the log's two signatures;
 - a cosignature from Zentri's own witness;
-- a cosignature from **at least one of the non-staff auditing witnesses**.
+- cosignatures from **a strict majority of the pinned non-staff auditing witnesses**: 1 of 1,
+  2 of 2, 2 of 3, 3 of 5.
+
+**Why a majority.** Any two majorities of the same list share at least one non-staff witness.
+That witness would have to cosign both sides of a fork, which an honest witness never does. So
+a split view needs Zentri and at least one independent witness to misbehave together. A weaker
+rule, such as "Zentri plus any one of two", fails this: one fork can carry Zentri and the first
+independent witness, and the other fork Zentri and the second. Neither independent witness
+breaks its own rule, and the client accepts both. Zentri's own cosignature adds nothing to the
+intersection, so it never counts towards the independent quorum.
 
 Public witnesses (Q3) add cosignatures but don't count towards the threshold at launch. The
-threshold is a list in the client build, changed only by a client release, as KyVerify's
-witness keys are (`kyverify:` §1).
+list and the threshold ship in the client build and change only with a client release, as
+KyVerify's witness keys do (`kyverify:` §1). A release that changes the list keeps the majority
+rule over the new list. A `kt.Policy` check refuses any policy whose accepted non-staff signer
+sets don't all pairwise intersect (§14).
 
 ### Who the witnesses are (owner D7, KyDrive F14)
 
 - **Zentri's witness**, run by Zentri on separate hosts, catches Zentri's own mistakes. It
   doesn't count as independent.
-- **One or two non-staff auditing witnesses**, under contract. D7 needs at least one. Two let
-  one be down without blocking first-sight keys (§7). The requirements in the contract:
-  - **Independence:** the operator is not Zentri staff, a contractor of Zentri for anything else,
-    or Zentri's hosting provider.
-  - **Key custody:** the operator makes the key on its own hardware (an HSM, or a device such
-    as the Armored Witness, unproven for our protocol), never exports it, and publishes its
-    public key on its own website. Zentri never holds a copy.
-  - **Software:** the operator builds `kt-witness` from a tagged release itself.
-  - **Right to publish:** the operator may publish evidence of a split view or a bad change
-    set without Zentri's consent. Zentri may not end the contract because of a publication.
-  - **Payment:** a fixed annual fee that covers hosting and on-call. It is not per cosignature
-    and does not depend on what the witness finds. Notice to end is at least six months, so a
-    replacement can be recruited and pinned in a client release first.
-  - **Service level:** 99.9% monthly. A missed cosignature blocks only first-sight keys.
+- **Non-staff auditing witnesses**, under contract. D7 needs at least one.
+  - **Availability follows from the majority.** With one witness, or with two, every one of
+    them is required, so any outage blocks first-sight keys (§7). Three witnesses at 2 of 3
+    tolerate one outage. Launch can go ahead with one, and the target is three (Q3, Q4).
+  - The requirements in the contract:
+    - **Independence:** the operator is not Zentri staff, a contractor of Zentri for anything else,
+      or Zentri's hosting provider.
+    - **Key custody:** the operator makes the key on its own hardware (an HSM, or a device such
+      as the Armored Witness, unproven for our protocol), never exports it, and publishes its
+      public key on its own website. Zentri never holds a copy.
+    - **Software:** the operator builds `kt-witness` from a tagged release itself.
+    - **Right to publish:** the operator may publish evidence of a split view or a bad change
+      set without Zentri's consent. Zentri may not end the contract because of a publication.
+    - **Payment:** a fixed annual fee that covers hosting and on-call. It is not per cosignature
+      and does not depend on what the witness finds. Notice to end is at least six months, so a
+      replacement can be recruited and pinned in a client release first.
+    - **Service level:** 99.9% monthly. While the quorum is short, first-sight keys wait,
+      and after 24 hours so do new wraps to pinned keys (§7). Nothing already held is lost.
 - **Recruiting.** Ask organisations that already run transparency witnesses or work on them
   (for example the Sigsum maintainers, operators in the transparency.dev witness network, a
   university security group, or a digital-rights non-profit), with the contract terms above.
@@ -480,8 +497,12 @@ Each rule gets a test that fails with its check removed:
 
 - **Split view:** two checkpoints of one size with different roots, each log-signed: a client
   holding one refuses the other and blocks wraps. A witness cosigns only one of them.
-- **Threshold:** a checkpoint without the non-staff cosignature, with a stale one, or with an
+- **Threshold:** a checkpoint without a non-staff majority, with a stale cosignature, or with an
   unpinned witness key is refused for a first sight.
+- **Quorum intersection:** for each policy the clients ship, a test lists every accepted set of
+  non-staff cosigners and asserts that every pair shares one. `kt.Policy` refuses "Zentri plus
+  any one of two". With two pinned non-staff witnesses, a checkpoint cosigned by Zentri and only
+  one of them is refused.
 - **Rollback:** a checkpoint smaller than the client's, or an epoch older than the checkpoint's
   newest, is refused.
 - **Wrong label:** a statement whose fields hash to another label, or a proof for another label,
@@ -504,8 +525,8 @@ Each rule gets a test that fails with its check removed:
 | --- | --- | --- | --- |
 | Q1 | Where the KT log service lives | (a) a new public repo; (b) inside KyIdentity; (c) in ky-primitives `cmd/` | (a) a new public, MIT repo `ky-transparency`. Three apps write here, and a separate service keeps that write path out of KyIdentity. Public, so witnesses and auditors can read what they check. |
 | Q2 | The map construction | (a) our own sparse Merkle tree, §5; (b) the IETF KEYTRANS protocol; (c) Meta's AKD (Rust) | (a) now, with versioned domains and vectors. KEYTRANS is still a draft (unproven: its status this month), and AKD would put Rust and a VRF into every client. Revisit KEYTRANS when it is an RFC; a move is a new log (§5). |
-| Q3 | Who the non-staff witness is, and the budget | Named candidates in §6 | Contract two paid auditing witnesses on the §6 terms. The owner names them and sets the fee. Ask public witnesses to cosign too, as a bonus that doesn't count toward the threshold. |
-| Q4 | The client's witness threshold | Zentri + 1 non-staff; Zentri + 2 non-staff; 1 non-staff only | Zentri's witness plus at least one of the non-staff ones. With two non-staff, one can be down. |
+| Q3 | Who the non-staff witnesses are, and the budget | Named candidates in §6 | Launch with at least one paid auditing witness on the §6 terms, and contract three, so 2 of 3 tolerates one outage. The owner names them and sets the fee. Ask public witnesses to cosign too, as a bonus that doesn't count toward the threshold. |
+| Q4 | The client's witness threshold | Zentri + any one non-staff; Zentri + a strict majority of non-staff; all non-staff | Zentri's witness plus a strict majority of the non-staff ones (§6). "Any one of two" is refused, because two forks could each carry a different independent witness. Two witnesses give no outage slack; three do. |
 | Q5 | Epoch and freshness | Epoch 10 s – 5 min; first sight 5 – 30 min; pinned 1 h – 7 days | 60 s epochs; 10 min for a first sight; 24 h for a new wrap to a pinned key. A new member waits at most about a minute to be reachable. |
 | Q6 | KyDrive's vault witness | Keep it; fold vault heads into KT | Keep it at launch, run by the same non-staff party. Folding needs the witness to check vault records, which KT's hash-only leaves can't. Revisit after launch. |
 | Q7 | Sigsum anchoring of KT checkpoints | None; hourly anchor | None at launch. Add an hourly anchor later for public, long-lived evidence. |
