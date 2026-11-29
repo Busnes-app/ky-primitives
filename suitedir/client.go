@@ -1,5 +1,5 @@
 // Package suitedir is the client for KyIdentity's suite directory: which suite apps a user
-// may open, the organisation's people for a picker, its suite groups (per org on a multi-tenant KyIdentity), the URL and shared syncauth secret of a paired app, and, on a multi-tenant KyIdentity, its organisations and erased subjects, plus storage usage reports and reserved grants. Server to server, with
+// may open, the organisation's people for a picker, its suite groups (per org, or changed across orgs, on a multi-tenant KyIdentity), the URL and shared syncauth secret of a paired app, and, on a multi-tenant KyIdentity, its organisations and erased subjects, plus storage usage reports and reserved grants. Server to server, with
 // the calling app's own OAuth client credentials (client_secret_basic). Contract:
 // KyIdentity-server docs/SUITE-DIRECTORY.md.
 package suitedir
@@ -418,6 +418,11 @@ func (c *Client) request(ctx context.Context, method, path string, q url.Values,
 	case http.StatusOK:
 	case http.StatusUnauthorized:
 		return ErrUnauthorized
+	case http.StatusConflict:
+		if err := resyncError(resp.StatusCode, raw); err != nil {
+			return err
+		}
+		return fmt.Errorf("suitedir: %s: status %d", path, resp.StatusCode)
 	case http.StatusNotFound:
 		var e struct {
 			Error string `json:"error"`

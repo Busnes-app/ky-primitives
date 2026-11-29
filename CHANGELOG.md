@@ -13,7 +13,12 @@ Keep unpublished changes separate from tagged releases.
 
 ## Unreleased source changes
 
-None.
+- Root (minor, for v0.13.0): `suitedir.Client.GroupChanges` reads one page of KyIdentity's
+  bulk suite groups feed (`GET /api/suite/groups?since=|cursor=`, multi-tenant only): every
+  org's changed groups as full snapshots with `OrgID` and `Revision`, a position to store
+  once the page is applied, and the restore generation. A malformed entry fails the page.
+  New `ErrResync`/`ResyncError` for `409 org_resync_required`. Needs a KyIdentity with
+  schema version 22; an older one answers `400`. Additive: no existing call changes.
 
 ## Root module
 
