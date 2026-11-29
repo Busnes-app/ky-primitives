@@ -1,6 +1,7 @@
 # Witnessed key transparency, design
 
-Date: 2026-11-29. **Status: draft for the owner's approval.** Nothing here is built.
+Date: 2026-11-29. **Status: approved by the owner, 29 Nov 2026.** The owner's answers are in §15.
+Step 1 of the build plan (§14) is under way in `Busnes-app/ky-transparency`.
 
 Owner decision D7 (29 Nov 2026) asks for **a witnessed key-transparency log before launch**.
 It covers the keys KyMessages, KyNotes and KyDrive clients see for the first time. It must be
@@ -179,8 +180,9 @@ Key Steward spec uses the same rule for its `retire` (`steward:` §10).
   version 1, and that each changed version went up by exactly one. Only then does it cosign.
   This holds for every label, including users whose devices are all offline.
 
-The auditing witness is a small program in ky-primitives, `cmd/kt-witness`, so that a party
-outside Zentri can build it from a short, tagged, public source. It keeps its state and key
+The auditing witness is a small program, `cmd/kt-witness` in the public MIT repo
+`ky-transparency` (Q1), so that a person outside Zentri can build it from a short, tagged,
+public source. It keeps its state and key
 apart from anything Zentri runs, as KyDrive's vault witness does (`kydrive:cmd/vault-witness`).
 
 ### The client's threshold
@@ -200,39 +202,88 @@ independent witness, and the other fork Zentri and the second. Neither independe
 breaks its own rule, and the client accepts both. Zentri's own cosignature adds nothing to the
 intersection, so it never counts towards the independent quorum.
 
-Public witnesses (Q3) add cosignatures but don't count towards the threshold at launch. The
-list and the threshold ship in the client build and change only with a client release, as
-KyVerify's witness keys do (`kyverify:` §1). A release that changes the list keeps the majority
-rule over the new list. A `kt.Policy` check refuses any policy whose accepted non-staff signer
-sets don't all pairwise intersect (§14).
+Public witnesses add cosignatures but don't count towards the threshold. The list and the
+threshold ship in the client build and change only with a client release, as KyVerify's
+witness keys do (`kyverify:` §1). A `kt.Policy` check refuses any policy whose accepted
+non-staff signer sets don't all pairwise intersect (§14).
 
-### Who the witnesses are (owner D7, KyDrive F14)
+### Changing the witness list
+
+Old and new client releases run side by side, so intersection inside one policy isn't enough.
+If a release with policy A ("W1") and a release with policy B ("2 of W1, W2, W3") are both in
+use, one fork can carry Zentri and W1 for old clients, and another can carry Zentri, W2 and W3
+for new ones. No witness signs both forks, and both sets of clients accept. So:
+
+- **Every pinned policy has an expiry**, `not_after`, at most 13 months after its release. A
+  client past it accepts no checkpoint for first sights or new wraps and asks for an update.
+  It keeps decrypting what it holds. This is the enforced retirement: once a policy has
+  expired, no client still accepts it.
+- **A new policy must intersect every policy that hasn't expired.** Every accepted non-staff
+  signer set of the new policy shares a witness with every accepted set of each older,
+  unexpired policy. The policy history is a file in `ky-transparency`; its CI runs
+  `kt.CheckTransition` over every pair of unexpired policies and fails the release otherwise.
+- **To grow, require the old quorum as well.** From "W1" to "2 of W1, W2, W3", the first new
+  release requires W1 *and* 2 of the three. When every "W1" release has expired, a later
+  release drops the extra W1 requirement. Removing a witness works the same way in reverse:
+  keep the old requirement until the releases that relied on it expire.
+
+### Who the witnesses are (owner D7, Q3)
 
 - **Zentri's witness**, run by Zentri on separate hosts, catches Zentri's own mistakes. It
   doesn't count as independent.
-- **Non-staff auditing witnesses**, under contract. D7 needs at least one.
+- **Non-staff witnesses are trusted individuals** outside the company (owner, Q3), each running
+  an auditing witness node. The owner hasn't named them yet. Names stay in config, never in
+  code. D7 needs at least one at launch; the target is three.
   - **Availability follows from the majority.** With one witness, or with two, every one of
-    them is required, so any outage blocks first-sight keys (§7). Three witnesses at 2 of 3
-    tolerate one outage. Launch can go ahead with one, and the target is three (Q3, Q4).
-  - The requirements in the contract:
-    - **Independence:** the operator is not Zentri staff, a contractor of Zentri for anything else,
-      or Zentri's hosting provider.
-    - **Key custody:** the operator makes the key on its own hardware (an HSM, or a device such
-      as the Armored Witness, unproven for our protocol), never exports it, and publishes its
-      public key on its own website. Zentri never holds a copy.
-    - **Software:** the operator builds `kt-witness` from a tagged release itself.
-    - **Right to publish:** the operator may publish evidence of a split view or a bad change
-      set without Zentri's consent. Zentri may not end the contract because of a publication.
-    - **Payment:** a fixed annual fee that covers hosting and on-call. It is not per cosignature
-      and does not depend on what the witness finds. Notice to end is at least six months, so a
-      replacement can be recruited and pinned in a client release first.
-    - **Service level:** 99.9% monthly. While the quorum is short, first-sight keys wait,
-      and after 24 hours so do new wraps to pinned keys (§7). Nothing already held is lost.
-- **Recruiting.** Ask organisations that already run transparency witnesses or work on them
-  (for example the Sigsum maintainers, operators in the transparency.dev witness network, a
-  university security group, or a digital-rights non-profit), with the contract terms above.
-  Who signs is the owner's choice (Q3). Unproven: that any of them will take an auditing
-  witness for a commercial service.
+    them is required, so any outage blocks first-sight keys (§7). Three at 2 of 3 tolerate
+    one outage.
+  - **Independence:** the person is not Zentri staff, a Zentri contractor for anything else,
+    or employed by Zentri's hosting provider. No two witnesses share a household or employer.
+  - **Right to publish:** a witness may publish evidence of a split view or a bad change set
+    without Zentri's consent, and the arrangement can't end because of a publication. Any
+    payment is fixed, never per cosignature or per finding. Six months' notice to stop, so a
+    replacement can be pinned and the old policy can expire first (above).
+  - **Service level:** 99.9% monthly as the aim. While the quorum is short, first-sight keys
+    wait, and after 24 hours so do new wraps to pinned keys (§7). Nothing already held is lost.
+
+### Onboarding a witness
+
+**The key ceremony**, once per witness, on a video call with the owner:
+
+1. The witness builds `kt-witness` from a tagged `ky-transparency` release on a machine they
+   control, and checks the release tag's signature.
+2. They run `kt-witness keygen` on that machine. It writes the Ed25519 private key to a file
+   only they can read (or onto a hardware token they hold) and prints the C2SP verifier key,
+   `<name>+<key id>+<base64 key>`. The private key never leaves their machine. Zentri never
+   holds a copy.
+3. They publish the verifier key on a page or account they control, and read its SHA-256 out
+   on the call. The owner checks it against the published copy.
+4. They sign a short statement with the new key ("I run witness `<name>` for the Zentri KT
+   log, cell `<cell>`, from `<date>`"), so the key is shown to be in their hands.
+
+**The config entry.** One entry per witness in `ky-transparency`'s witness file, added by a
+reviewed pull request that links the published key and the signed statement:
+
+```json
+{
+  "name": "witness.example.org",
+  "vkey": "witness.example.org+1a2b3c4d+AW...",
+  "url": "https://witness.example.org/",
+  "independent": true,
+  "cells": ["us-east-2"],
+  "added": "2026-12-15"
+}
+```
+
+A policy (`cells`, the witness names it requires, its threshold and `not_after`) refers to
+entries by name. Clients pin the policy at build time; the file is not fetched at run time.
+
+**What each witness runs:** one `kt-witness` process, on a small server or an always-on home
+machine with a public HTTPS endpoint (C2SP `tlog-witness` `add-checkpoint`). It keeps its key
+and its newest cosigned checkpoint per log on its own disk, fetches each epoch's change set
+and audits it (above), and serves an evidence endpoint for split-view reports (Q10). It needs
+no database and no Zentri credentials. A witness that loses its state must not start again
+with an empty one: it stops and gets a new key, through a new ceremony.
 
 ## 7. Client verification
 
@@ -325,7 +376,7 @@ its clients verify before wrapping (§7) and watch their own labels. The ky-prim
 package does all the KT checks. The apps own the `value` encodings and the UI.
 
 The KyMessages and KyNotes workers post what they need from the log in the board folder
-`zentri-hostile-review`. None had posted when this draft was written. This section is the
+`zentri-hostile-review`. None had posted when this spec was written. This section is the
 proposal they should check, and any change goes into this spec before the build.
 
 ### 8.1 KyMessages (H3, Daybreak DB-H2)
@@ -480,12 +531,14 @@ map_proof, epoch, epoch_proof, checkpoint, consistency}`.
 
 ## 14. Build plan
 
-1. **ky-primitives `kt`**: the package, vectors and pqwasm exports in §13; `cmd/kt-witness`
-   with the audit check.
+1. **`ky-transparency` core** (Q1, Q2): the sparse Merkle map and the epoch log, with
+   inclusion, absence and consistency proofs and their verifiers, standard library only, and
+   test vectors. Then `cmd/kt-witness` with the audit check, and the ky-primitives `kt`
+   client package and pqwasm exports in §13, held to the same vectors.
 2. **The KT log service** (Q1): submit, epochs, map storage in the cell's PostgreSQL, checkpoint
    signing, cosignature collection, the static copy, Cells refusals.
 3. **Witnesses**: the contract, the non-staff operator's key ceremony, and the client builds that
-   pin their keys (owner, Q3, Q4).
+   pin their keys (§6, "Onboarding a witness"); the names come from the owner.
 4. **KyMessages, KyNotes, KyDrive**: §8, each in its own repo and batch (KM-2, KN-3, KD-3).
    KyDrive group expansion waits for KD-3.
 5. **Fingerprints and safety numbers** in each client (§10). These don't wait for steps 1-3 and
@@ -503,6 +556,9 @@ Each rule gets a test that fails with its check removed:
   non-staff cosigners and asserts that every pair shares one. `kt.Policy` refuses "Zentri plus
   any one of two". With two pinned non-staff witnesses, a checkpoint cosigned by Zentri and only
   one of them is refused.
+- **Policy transitions:** `kt.CheckTransition` refuses moving from "W1" to "2 of W1, W2, W3"
+  while the "W1" policy hasn't expired, and accepts "W1 and 2 of W1, W2, W3". A client past
+  its policy's `not_after` accepts no checkpoint for a first sight or a new wrap.
 - **Rollback:** a checkpoint smaller than the client's, or an epoch older than the checkpoint's
   newest, is refused.
 - **Wrong label:** a statement whose fields hash to another label, or a proof for another label,
@@ -519,20 +575,23 @@ Each rule gets a test that fails with its check removed:
 - **Freshness:** a first sight against a checkpoint 11 minutes old waits; a new wrap to a pinned
   key against one 25 hours old waits.
 
-## 15. Questions for the owner
+## 15. The owner's decisions (29 Nov 2026)
 
-| # | Question | Options | Recommendation |
+The owner approved this design on 29 Nov 2026 and answered every question. The answers
+are binding; the options considered are kept for the record.
+
+| # | Question | Options | Decision |
 | --- | --- | --- | --- |
-| Q1 | Where the KT log service lives | (a) a new public repo; (b) inside KyIdentity; (c) in ky-primitives `cmd/` | (a) a new public, MIT repo `ky-transparency`. Three apps write here, and a separate service keeps that write path out of KyIdentity. Public, so witnesses and auditors can read what they check. |
-| Q2 | The map construction | (a) our own sparse Merkle tree, §5; (b) the IETF KEYTRANS protocol; (c) Meta's AKD (Rust) | (a) now, with versioned domains and vectors. KEYTRANS is still a draft (unproven: its status this month), and AKD would put Rust and a VRF into every client. Revisit KEYTRANS when it is an RFC; a move is a new log (§5). |
-| Q3 | Who the non-staff witnesses are, and the budget | Named candidates in §6 | Launch with at least one paid auditing witness on the §6 terms, and contract three, so 2 of 3 tolerates one outage. The owner names them and sets the fee. Ask public witnesses to cosign too, as a bonus that doesn't count toward the threshold. |
-| Q4 | The client's witness threshold | Zentri + any one non-staff; Zentri + a strict majority of non-staff; all non-staff | Zentri's witness plus a strict majority of the non-staff ones (§6). "Any one of two" is refused, because two forks could each carry a different independent witness. Two witnesses give no outage slack; three do. |
-| Q5 | Epoch and freshness | Epoch 10 s – 5 min; first sight 5 – 30 min; pinned 1 h – 7 days | 60 s epochs; 10 min for a first sight; 24 h for a new wrap to a pinned key. A new member waits at most about a minute to be reachable. |
-| Q6 | KyDrive's vault witness | Keep it; fold vault heads into KT | Keep it at launch, run by the same non-staff party. Folding needs the witness to check vault records, which KT's hash-only leaves can't. Revisit after launch. |
-| Q7 | Sigsum anchoring of KT checkpoints | None; hourly anchor | None at launch. Add an hourly anchor later for public, long-lived evidence. |
-| Q8 | KT on Enterprise | At launch; phase 2; never | Phase 2, after hosted. It closes the steward stale tail. The witness there is Zentri's, plus any the customer names. |
-| Q9 | Safety numbers | Per app with one encoding; one suite identity key | Per app with one shared encoding now. A suite identity key that signs each app's key is a separate design. |
-| Q10 | Split-view evidence | Send automatically; ask the user; keep local | Send automatically to the non-staff witnesses and Zentri. It is two signed checkpoints and nothing about the account. Also add the KyMessages checkpoint hash in messages. |
-| Q11 | KyMessages room rosters in KT | Log a roster head per room; don't | Don't. Room membership is KyMessages' own state, handled in that app. |
-| Q12 | Post-quantum signatures on checkpoints | Ed25519 only; Ed25519 + hybridsig from the log; wait for a C2SP PQ cosignature | The log signs both. Witnesses cosign with Ed25519 until C2SP defines a PQ cosignature. No PQ claim for KT. |
-| Q13 | Wraps from unverified web pages | Allow wraps to logged keys, with the notice; no first-sight wraps without KyVerify | Allow, with the "Code not verified" notice, the same as D8 for decryption. KyNotes DB-H1's fix accepts a witnessed proof as enough. |
+| Q1 | Where the KT log service lives | (a) a new public repo; (b) inside KyIdentity; (c) in ky-primitives `cmd/` | (a) a new public, MIT repo, `Busnes-app/ky-transparency`. |
+| Q2 | The map construction | (a) our own sparse Merkle tree, §5; (b) the IETF KEYTRANS protocol; (c) Meta's AKD (Rust) | (a) our own sparse Merkle tree, with versioned domains and vectors. A later move to KEYTRANS is a new log (§5). |
+| Q3 | Who the non-staff witnesses are | Organisations under contract; trusted individuals | **Trusted individuals** outside the company, each running a witness node. Not named yet: onboarding is §6, and the names are config. |
+| Q4 | The client's witness threshold | Zentri + any one non-staff; Zentri + a strict majority of non-staff; all non-staff | Zentri's witness plus a **strict majority of the non-staff witnesses**: 2 of 3 at the target size. Changes follow §6, "Changing the witness list". |
+| Q5 | Epoch and freshness | Epoch 10 s – 5 min; first sight 5 – 30 min; pinned 1 h – 7 days | 60 s epochs; 10 min for a first sight; 24 h for a new wrap to a pinned key. |
+| Q6 | KyDrive's vault witness | Keep it; fold vault heads into KT | Keep it. |
+| Q7 | Sigsum anchoring of KT checkpoints | None; hourly anchor | None at launch. |
+| Q8 | KT on Enterprise | At launch; phase 2; never | Phase 2. |
+| Q9 | Safety numbers | Per app with one encoding; one suite identity key | Per app, with one shared encoding. |
+| Q10 | Split-view evidence | Send automatically; ask the user; keep local | Send automatically to the non-staff witnesses and Zentri, plus the KyMessages checkpoint hash in messages. |
+| Q11 | KyMessages room rosters in KT | Log a roster head per room; don't | Don't. |
+| Q12 | Post-quantum signatures on checkpoints | Ed25519 only; Ed25519 + hybridsig from the log; wait for a C2SP PQ cosignature | The log signs both Ed25519 and hybridsig; witnesses cosign with Ed25519. No PQ claim for KT. |
+| Q13 | Wraps from unverified web pages | Allow wraps to logged keys, with the notice; no first-sight wraps without KyVerify | Allow, with the "Code not verified" notice. |
