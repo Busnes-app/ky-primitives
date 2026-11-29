@@ -199,6 +199,7 @@ people, err := dir.People(ctx, claims.Subject, "ali", 10)   // picker: q 2-64 ch
 people, err = dir.Resolve(ctx, claims.Subject, []string{"alice@example.com"}) // 1-100 addresses
 groups, err := dir.Groups(ctx) // suite groups for this app: poll every 60 s and reconcile
 orgs, since, err := dir.Orgs(ctx, since) // multi-tenant KyIdentity: orgs changed after since
+page, err := dir.GroupChanges(ctx, pos, gen, 0) // multi-tenant: one page of groups changed across orgs
 if errors.Is(err, suitedir.ErrNoPeer) { /* not paired: use explicit config */ }
 ```
 
@@ -230,6 +231,20 @@ are not a JSON object, or a revision at or below `since` or lower than the one b
 the whole call, so an app never moves past an org it did not apply (`TestOrgs*`). A repeated
 cursor fails the call. Stop serving an org that is not `OrgActive`; drop its data only at
 `OrgDeleted`.
+
+`GroupChanges(ctx, position, restoreGeneration, limit)` (multi-tenant KyIdentity only) reads
+one page of the calling app's suite groups that changed after `position` across every org
+`Orgs` lists: each a full `Group` snapshot with its `OrgID` and install-wide `Revision`.
+Start from `""`; reconcile the page per org, then store `page.Position` and
+`page.RestoreGeneration`, and call again at once while `page.More`. A failed call changes
+nothing, so the next pass asks from the same place. Like `Orgs` it never drops an entry: an
+org ID that is not a lowercase UUID, an empty or over-long ID, a blank name, a bad slug, an
+unknown state, an archived group with members, an active group with missing or empty
+member subjects, an entry not after the position or out of `(revision, id)` order, more
+entries than `limit`, or a `next` that is not the last entry fails the page
+(`TestGroupChangesRefusesMalformedPages`). Pages are read to 16 MiB. After a KyIdentity
+restore a stored position answers `ErrResync` (a `*ResyncError` carrying the new
+generation): reapply every group from `""` with it (`TestGroupChangesResync`).
 
 `Erased(ctx, since)` reads erasure notices from a multi-tenant KyIdentity. Each
 `ErasedSubject` carries the subject, its organisation UUID and a unique revision. These
