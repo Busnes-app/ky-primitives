@@ -2,44 +2,29 @@ package kyprimitives
 
 import (
 	"errors"
+	"go/parser"
+	"go/token"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
 
 // allowed is the module's entire dependency budget.
-//
-// The rule used to be "no dependencies, ever", so that products with minimal trees could
-// import capsule and shamir for free — kypassword-server's go.mod named no third-party
-// module at all, and now names exactly one: this library. Argon2 broke the rule: the suite
-// standardised on it for password hashing, and it is not in the standard library and not
-// on a proposal track.
-//
-// So the budget is x/crypto and the x/sys it drags in, and nothing else. Every other
-// package in this module stays standard-library-only; a consumer that only wants capsule
-// still compiles none of this, though it does inherit the requirement in its go.mod.
 var allowed = map[string]bool{
 	"golang.org/x/crypto": true,
 	"golang.org/x/sys":    true,
+	// Owner approval, 2026-11-30: IDNA for ssoroute only, with x/text transitive.
+	"golang.org/x/net":  true,
+	"golang.org/x/text": true,
 }
 
 var requireLine = regexp.MustCompile(`^([a-zA-Z0-9._~/-]+\.[a-zA-Z0-9._~/-]+)\s+v`)
 
 const selfModule = "github.com/Busnes-app/ky-primitives"
-
-// importsOf returns every quoted import path in src that starts with prefix.
-func importsOf(src, prefix string) []string {
-	var found []string
-	for _, chunk := range strings.Split(src, `"`+prefix)[1:] {
-		if end := strings.Index(chunk, `"`); end >= 0 {
-			found = append(found, prefix+chunk[:end])
-		}
-	}
-	return found
-}
 
 func TestModuleDependenciesAreAllowlisted(t *testing.T) {
 	raw, err := os.ReadFile("go.mod")
@@ -69,18 +54,8 @@ func TestModuleDependenciesAreAllowlisted(t *testing.T) {
 	}
 }
 
-// Only the password package may import outside the standard library. This is the check
-// that keeps the budget from spreading once it exists.
-//
-// It discovers packages rather than listing them, so a package added later is covered
-// without anyone remembering to add it here.
-//
-// The walk is recursive on purpose. It used to read one directory level, so cmd/ was
-// listed and cmd/kyauditverify/ — where every command actually lives — was never opened:
-// an x/crypto import placed there passed this test and TestModuleDependenciesAreAllowlisted
-// alike, because x/crypto is already a permitted require. A one-level scan cannot make the
-// "covered without anyone remembering" promise the paragraph above makes.
-func TestOnlyPasswordImportsADependency(t *testing.T) {
+// Scan recursively, including tests and files for other build targets.
+func TestPackageDependencyBoundaries(t *testing.T) {
 	checked := 0
 	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -97,29 +72,39 @@ func TestOnlyPasswordImportsADependency(t *testing.T) {
 				}
 			}
 			name := d.Name()
-			if path != "." && (name == "password" || name == "testdata" || strings.HasPrefix(name, ".")) {
+			if path != "." && (name == "testdata" || strings.HasPrefix(name, ".")) {
 				return fs.SkipDir
 			}
 			return nil
 		}
-		// This file names the allowed modules as string literals, so scanning it for
-		// import paths would report its own allowlist as a violation.
-		if !strings.HasSuffix(path, ".go") || path == "nodeps_test.go" {
+		if !strings.HasSuffix(path, ".go") {
 			return nil
 		}
 		checked++
-		src, err := os.ReadFile(path)
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
 		if err != nil {
 			return err
 		}
-		for _, dep := range []string{"golang.org/x/", "github.com/"} {
-			for _, imp := range importsOf(string(src), dep) {
-				// The module importing itself is not a dependency.
-				if strings.HasPrefix(imp, selfModule) {
+		for _, spec := range file.Imports {
+			imp, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				return err
+			}
+			first, _, _ := strings.Cut(imp, "/")
+			if !strings.Contains(first, ".") || imp == selfModule || strings.HasPrefix(imp, selfModule+"/") {
+				continue
+			}
+			switch filepath.Dir(path) {
+			case "password":
+				if strings.HasPrefix(imp, "golang.org/x/crypto/") || strings.HasPrefix(imp, "golang.org/x/sys/") {
 					continue
 				}
-				t.Errorf("%s imports %s; only password may", path, imp)
+			case "ssoroute":
+				if imp == "golang.org/x/net/idna" {
+					continue
+				}
 			}
+			t.Errorf("%s imports %s outside its dependency budget", path, imp)
 		}
 		return nil
 	})
@@ -129,5 +114,5 @@ func TestOnlyPasswordImportsADependency(t *testing.T) {
 	if checked == 0 {
 		t.Fatal("no package files were checked, so this test proves nothing")
 	}
-	t.Logf("checked %d files outside password", checked)
+	t.Logf("checked %d root module files", checked)
 }

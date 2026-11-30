@@ -16,6 +16,7 @@ and disclosure.
 - Capsule sealing binds a container to the pinned recovery public key; a change must preserve that binding and the integrity proof that `capsule.Open` enforces.
 - The recovery client refuses non-HTTPS recovery URLs and, by default, private, loopback, and link-local targets; an explicit opt-in exists for operator LANs with loopback still refused.
 - Shared primary `s3` requests require verified HTTPS and refuse redirects. Streaming PUT uses UNSIGNED-PAYLOAD under TLS; products own authenticated sealing, authorization and quota/replica policy. Explicit all-version erasure requires a writer fence and cannot override provider retention or erase another bucket's replica. See [the S3 contract](docs/S3.md).
+- `ssoroute` is routing, not authentication. It does not look up accounts; callers own rate limits, session and OIDC checks. Its domain policy rejects mixed-script labels, and its short-lived marker only suppresses automatic redirects. See [the adoption contract](docs/IDENTITY.md#ssoroute).
 - Public functions are a boundary: validate there, and keep error text free of secret material.
 - TOTP refuses decoded secrets below 128 bits; preserve legacy enrolment records
   and require issuer re-enrolment rather than silently replacing their secrets.

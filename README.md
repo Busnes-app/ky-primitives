@@ -14,21 +14,13 @@ dependencies are not requirements of this root module.
 - [Assurance case](docs/ASSURANCE-CASE.md) — threat model, trust boundaries, and why the security requirements are met.
 - [Strong-cryptography configuration](docs/STRONG-CRYPTO.md) — required source/key sizes, verified TLS peer policy and excluded compatibility destinations.
 
-The root module's dependency budget is **`golang.org/x/crypto` and the `golang.org/x/sys` it drags in,
-and nothing else.** In that module, everything but `password` is standard-library-only. The rule was "no
-dependencies, ever" so that products with minimal trees could import this for free —
-`kypassword-server`'s `go.mod` named no third-party module at all, and now names exactly
-one: this library — and Argon2 is the one thing that broke it: the suite standardised on it for password hashing, and it is neither in the
-standard library nor on a proposal track.
-
-Two tests hold that line. `TestModuleDependenciesAreAllowlisted` fails on any `require`
-outside the budget; `TestOnlyPasswordImportsADependency` discovers every other package and
-fails if any of them imports one. A consumer that only wants `capsule` compiles none of
-`x/crypto`, but it does inherit the requirement in its own `go.mod` — that is the cost.
-
-`go list -m all` names five `golang.org/x` modules because they sit in `x/crypto`'s own
-requirement graph. Only two reach `go.sum`, and the build compiles three packages:
-`x/sys/cpu`, `x/crypto/blake2b` and `x/crypto/argon2`.
+The root module is standard-library-only except for `password` (Argon2 from
+`golang.org/x/crypto`, with `golang.org/x/sys`) and `ssoroute`
+(`golang.org/x/net/idna`, with `golang.org/x/text` transitive; owner approval,
+2026-11-30). `TestModuleDependenciesAreAllowlisted` checks the module budget;
+`TestPackageDependencyBoundaries` enforces where packages can be imported.
+Consumers of unrelated packages inherit the module requirements but do not
+compile these dependencies.
 
 A primitive belongs here when the suite's copies of it disagree in a way that silently
 corrupts or loses recovery data. Duplicated HTTP, session and header code across the suite
@@ -56,6 +48,7 @@ Each package's contract, the flaws it replaced and the tests that pin it are in 
 | [`derive`](docs/CREDENTIALS.md#derive) | The login secret a client sends in place of a password: PBKDF2-SHA256 stretched, then HKDF-SHA256 expanded. |
 | [`syncauth`](docs/IDENTITY.md#syncauth) | One definition of how KySignOn signs a directory-sync event and how a product verifies it. |
 | [`oidcverify`](docs/IDENTITY.md#oidcverify) | Verifies ML-DSA-65 (RFC 9964 AKP JWK) and RS256 tokens KySignOn issues against its JWKS, plus shared AKP+RSA JWKS strength enforcement, on the standard library. |
+| [`ssoroute`](docs/IDENTITY.md#ssoroute) | Browser sign-in routing by domain, same-origin return paths, automatic-redirect loop protection, and OIDC login hints. |
 | [`scim`](docs/IDENTITY.md#scim) | The SCIM 2.0 client KySignOn provisions accounts with, and the RFC 7643 User type it shares with a server. |
 | [`suitedir`](docs/IDENTITY.md#suitedir) | Asks KyIdentity which suite apps a user may open, which organisation people the calling app can offer, its suite groups (per org or changed across orgs), a paired app's URL and shared syncauth secret, and a multi-tenant install's organisations and erased subjects. |
 | [`s3`](docs/S3.md) | Shared signed HTTPS object/version client; products own storage policy. |

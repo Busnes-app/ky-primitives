@@ -138,6 +138,44 @@ The `oidcverify/logout_test.go` suite checks both logout scopes, malformed claim
 signatures, purpose separation through all three authentication APIs, JWKS reuse, and
 exact freshness/replay boundaries with an injected clock.
 
+## ssoroute
+
+`Decide` compares exact lower-case ASCII domain names after strict,
+non-transitional UTS #46 lookup and removal of one trailing dot. Unicode and
+Punycode spellings compare alike; lookalikes do not match unless the lookup
+profile normalizes them to the same bytes. Each decoded label may use at most
+one script (excluding Common and Inherited characters). This deliberately
+rejects some legitimate mixed-script labels. Invalid mailboxes and domains get
+the same password response as an unconfigured domain. The domain list should be
+small and come from trusted administrator configuration.
+
+- **Hosted:** on an unauthenticated browser navigation, use `SafeReturnPath`
+  on the requested target and pass the result unchanged to the existing OIDC
+  start. Invalid targets fall back to `/`. Do not show a password route.
+- **Self-hosted with SSO:** use a bounded, login-rate-limited POST for the email
+  step. Call `WriteRoute(w, Decide(email, configuredDomains))` before any
+  account lookup. Both route values use HTTP 200; every valid address in a
+  domain must get the same status, body, and account-independent processing.
+  Do not put the email or an authorization URL in that response. Show the explicit **Use a
+  password instead** option on the SSO step. Installs without SSO keep their
+  existing sign-in flow.
+- **Loop protection:** call `ShouldAutoRedirect` before the automatic redirect,
+  then set the value from `NewLoopMarker` in a host-only, `Secure`, `HttpOnly`,
+  `SameSite=Lax` cookie with `Path=/` and `Max-Age` matching `LoopWindow`.
+  A recent marker still blocks when replayed; invalid markers fail closed, and
+  an authentic expired marker no longer blocks. On a callback error, render the
+  error page directly rather than restarting sign-in. Render **Try again** when
+  an automatic attempt is refused; explicit retry may clear the marker and start
+  one new attempt. Clear it after successful sign-in. Use an app-specific random
+  key shared by replicas, not a password or a key used by an unrelated service.
+- **Hint:** use `WithLoginHint` on the configured OIDC authorization endpoint
+  with the original email from the SSO step. If the email exceeds the 254-byte
+  hint cap, omit the optional hint rather than truncating it. Do not accept the
+  endpoint from the browser, use the hint as proof of identity, or log the URL.
+
+The app owns session checks, OIDC state/nonce/PKCE, callback handling, and
+mode gating. Native clients are unchanged.
+
 ## scim
 
 The SCIM 2.0 client KySignOn provisions accounts with, and the RFC 7643 User type it shares
