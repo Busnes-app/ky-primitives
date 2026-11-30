@@ -13,7 +13,14 @@ Keep unpublished changes separate from tagged releases.
 
 ## Unreleased source changes
 
-None.
+### v0.13.1 (planned)
+
+Adds [`ssoroute`](docs/IDENTITY.md#ssoroute) for email-first browser sign-in,
+exact IDNA domain matching, validated local return paths, short-lived redirect
+markers, and encoded OIDC login hints. The root module adds `golang.org/x/net`
+`v0.63.0` and transitive `golang.org/x/text` `v0.44.0` for this package only.
+Existing calls and stored formats do not change. No migration is required;
+apps opt in to the helpers.
 
 ## Root module
 
