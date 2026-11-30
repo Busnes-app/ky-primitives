@@ -66,6 +66,8 @@ Shared security primitives for the Ky suite. Package contracts and usage live in
 
 ## Verification
 
+- Merge gate `vulncheck` requires every application CI job in `.github/workflows/ci.yml` to succeed on pull requests and merge-queue candidates.
+
 Use the build, vet, race-test and vulnerability commands in `.github/workflows/ci.yml`.
 Both modules also run fresh race tests with `GODEBUG=fips140=on`. The root
 `TestStrongTLSProfile` uses separate processes and actual verified TLS handshakes

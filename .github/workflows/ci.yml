@@ -66,7 +66,8 @@ jobs:
         run: go test -race -count=1 ./...
         working-directory: offsite
 
-  vulncheck:
+  vulnerability-scan:
+    name: Go vulnerability scan
     # nodeps_test.go pins which dependencies are allowed. It says nothing about which
     # versions, and x/crypto is where a password-hashing CVE would land.
     if: github.event.pull_request.draft != true
@@ -139,3 +140,14 @@ jobs:
       - run: go test -count=1 -v ./cmd/pqwasm
         env:
           KY_REQUIRE_WASM: '1'
+
+  vulncheck:
+    name: vulncheck
+    needs: [test, vulnerability-scan, reuse, s3, wasm]
+    if: (always()) && github.event.pull_request.draft != true
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every CI job to succeed
+        run: test "${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}" = true
