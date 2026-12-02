@@ -13,6 +13,10 @@ Keep unpublished changes separate from tagged releases.
 
 ## Unreleased source changes
 
+### offsite/v0.3.1 — pending
+
+- Refresh AWS SDK Go v2 to `v1.48.2`, SFTP to `v1.13.13`, and their Smithy and x/net dependencies. Public APIs and backup formats remain unchanged; no configuration or data migration is required. This patch version is planned against the last `offsite/v0.3.0` tag and is not yet published. No vulnerability identifier is associated with this maintenance update.
+
 ### v0.13.1 (planned)
 
 Adds [`ssoroute`](docs/IDENTITY.md#ssoroute) for email-first browser sign-in,
