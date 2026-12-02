@@ -218,6 +218,9 @@ type Org struct {
 	HomeRegion string          `json:"home_region"`
 	Enabled    bool            `json:"enabled"`
 	Quotas     json.RawMessage `json:"quotas"`
+	// These per-member send entitlements are zero when the feed does not publish them.
+	MemberSendPerHour      int `json:"memberSendPerHour,omitempty"`
+	MemberRecipientsPerDay int `json:"memberRecipientsPerDay,omitempty"`
 }
 
 const (

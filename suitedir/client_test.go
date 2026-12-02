@@ -401,7 +401,7 @@ func suitePages(t *testing.T, feed string, pages map[string]string) (*Client, *[
 
 func TestOrgsFollowsPagesFromSince(t *testing.T) {
 	c, queries := suitePages(t, "orgs", map[string]string{
-		"limit=500&since=4":    `{"orgs":[{"id":"a","status":"active","revision":5,"home_region":"eu-central","enabled":true,"quotas":{"storage_gb":5}}],"next":"5.a"}`,
+		"limit=500&since=4":    `{"orgs":[{"id":"a","status":"active","revision":5,"home_region":"eu-central","enabled":true,"quotas":{"storage_gb":5},"memberSendPerHour":12,"memberRecipientsPerDay":34}],"next":"5.a"}`,
 		"cursor=5.a&limit=500": `{"orgs":[{"id":"b","status":"deleted","revision":7,"enabled":false,"quotas":{}}],"next":"7.b"}`,
 		"cursor=7.b&limit=500": `{"orgs":[]}`,
 	})
@@ -411,6 +411,10 @@ func TestOrgsFollowsPagesFromSince(t *testing.T) {
 	}
 	if next != 7 || len(orgs) != 2 || orgs[0].ID != "a" || orgs[0].HomeRegion != "eu-central" || orgs[1].HomeRegion != "" || !orgs[0].Enabled || string(orgs[0].Quotas) != `{"storage_gb":5}` || orgs[1].Status != OrgDeleted {
 		t.Fatalf("orgs %+v next %d", orgs, next)
+	}
+	if orgs[0].MemberSendPerHour != 12 || orgs[0].MemberRecipientsPerDay != 34 ||
+		orgs[1].MemberSendPerHour != 0 || orgs[1].MemberRecipientsPerDay != 0 {
+		t.Fatalf("send entitlements: %+v", orgs)
 	}
 	if len(*queries) != 3 {
 		t.Fatalf("queries %q", *queries)
