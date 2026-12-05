@@ -56,7 +56,7 @@ Each package's contract, the flaws it replaced and the tests that pin it are in 
 | [`netallow`](docs/NETWORK.md#netallow) | The office-network allowlist that exempts requests from per-IP rate limits. |
 | [`applysetup`](docs/INSTALLER-SETUP.md#applysetup) | Container-local installer bundle decoding, refusals, and staged preparation. |
 | [`hybridsig`](docs/HYBRIDSIG.md#hybridsig) | ML-DSA-65 + Ed25519 signatures, both required, in a Ky-internal format (Go 1.27); also built for browsers as `cmd/pqwasm`. |
-| [`kt`](kt/README.md) | Verify a witnessed key-transparency checkpoint, continuity, and map inclusion or absence. The KyMessages verifier also builds for browsers with Go 1.27. |
+| [`kt`](kt/README.md) | Verify a witnessed key-transparency checkpoint, continuity, and map inclusion or absence. The KyMessages verifier also builds for browsers with Go 1.27. Shared app safety numbers. |
 
 ## offsite nested module
 

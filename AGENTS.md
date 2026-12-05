@@ -33,6 +33,9 @@ Shared security primitives for the Ky suite. Package contracts and usage live in
   staging; products retain envelope validation, credential generation and native setup.
 - `xwing` wire format (`0x01 ‖ enc ‖ ct`) and `xwing/testdata/vectors.json` are a cross-language
   contract: change them only with a new version byte, and keep `recoverykey` byte-identical.
+- `kt.SafetyNumber` framing, digits and QR text (v1) and `kt/testdata/safety-number.json` are a
+  cross-language contract for every app: change them only with a new `SafetyDomain` version.
+  `VerifyQR` reads only the digest from a QR, never a peer identifier, URL or key.
 - `oidcverify.VerifyLogout` returns logout-only claims. Share signature/JWKS verification
   with authentication while retaining separate purpose checks; logout tokens must fail
   `Verify`, `VerifyWithNonce`, and `Middleware`.
