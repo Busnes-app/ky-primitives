@@ -15,6 +15,10 @@ Keep unpublished changes separate from tagged releases.
 
 - Root: `suitedir.Org` decodes optional per-member send entitlements from the org feed.
   Both fields stay zero when the producer omits them. No data migration is required.
+- Root: `kt.SafetyNumber` adds the shared v1 safety number (`ky-kt/safety-number/v1`) for
+  KyMessages, KyNotes and KyDrive, its 60-digit display, its offline QR text and the
+  `ktSafetyNumber`/`ktVerifySafetyQR` browser exports. Frozen vectors:
+  `kt/testdata/safety-number.json`. Existing fingerprints and formats are unchanged.
 
 ### offsite/v0.3.1 — pending
 
