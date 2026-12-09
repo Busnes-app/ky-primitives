@@ -13,6 +13,8 @@ Keep unpublished changes separate from tagged releases.
 
 ## Unreleased source changes
 
+- Root: new `keyringhandoff` package: `ValidatePublicKey` (canonical X-Wing `keyring_pk` only),
+  `WithKeyringPK` (authorize URL option) and the `Binding` record. Additive; no migration.
 - Root: `suitedir.Org` decodes optional per-member send entitlements from the org feed.
   Both fields stay zero when the producer omits them. No data migration is required.
 - Root: `kt.SafetyNumber` adds the shared v1 safety number (`ky-kt/safety-number/v1`) for
