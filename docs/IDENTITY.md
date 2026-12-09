@@ -176,6 +176,26 @@ small and come from trusted administrator configuration.
 The app owns session checks, OIDC state/nonce/PKCE, callback handling, and
 mode gating. Native clients are unchanged.
 
+## keyringhandoff
+
+The relying-party half of KyIdentity's keyring handoff. It never sees the seed,
+the subkey or `#kh=`.
+
+- `ValidatePublicKey` accepts only the canonical unpadded base64url X-Wing
+  public key (1622 characters). Padding, the standard alphabet, a second
+  spelling of the last character, other lengths and the legacy P-256 key are
+  refused.
+- `WithKeyringPK` adds a validated `keyring_pk` to the configured authorization
+  URL. Call it from a POST start route only; a GET start must reject
+  `keyring_pk` so it never reaches an access log. It refuses `prompt=none`, an
+  existing `keyring_pk`, a fragment and a non-HTTPS URL (loopback HTTP excepted).
+- `Binding` is the record the callback stores on the session for one claim within
+  `BindingTTL` (60 s). The app deletes it atomically on first claim, in its own
+  database. It holds the spent `code` and `nonce`: `String`, `GoString` and
+  `LogValue` print a placeholder, but do not log the JSON form.
+- Return paths for these flows: use `ssoroute.SafeReturnPath`, which refuses
+  absolute, `//host` and backslash forms. Do not put a fragment on the redirect.
+
 ## scim
 
 The SCIM 2.0 client KySignOn provisions accounts with, and the RFC 7643 User type it shares
