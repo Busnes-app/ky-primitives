@@ -3,10 +3,10 @@ module github.com/Busnes-app/ky-primitives/offsite
 go 1.26.6
 
 require (
-	github.com/aws/aws-sdk-go-v2 v1.48.2
+	github.com/aws/aws-sdk-go-v2 v1.49.0
 	github.com/cloudsoda/go-smb2 v0.0.0-20261105190815-95be04a983b8
 	github.com/pkg/sftp v1.13.13
-	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto v0.60.0
 )
 
 require (
