@@ -433,6 +433,9 @@ func (c *Client) request(ctx context.Context, method, path string, q url.Values,
 		if json.Unmarshal(raw, &e) == nil && e.Error == "no_peer" {
 			return ErrNoPeer
 		}
+		if method == http.MethodGet && path == "storage" && e.Error == "not_found" {
+			return ErrNoPool
+		}
 		fallthrough
 	default:
 		return fmt.Errorf("suitedir: %s: status %d", path, resp.StatusCode)

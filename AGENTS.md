@@ -58,6 +58,8 @@ Shared security primitives for the Ky suite. Package contracts and usage live in
   `ReportStorage` validates an entire bounded report batch and response against the submitted orgs,
   sequences, bytes and requested grant. Missing/null figures fail the call. Products own durable
   report snapshots, retries, grant expiry from request time and stale-sequence operator recovery.
+  `StoragePool` reads the user's org pool for the account footer (display only, never a write check);
+  its 404 `not_found` is `ErrNoPool` (no meter), and a missing, null or negative figure fails the call.
   HTTPS issuer (loopback http for tests), no redirects, bounded body; no caching.
 - REUSE: `REUSE.toml` names every file's license and copyright; `LICENSES/` holds the
   texts. Copied third-party files (e.g. `recoverykey/testdata/xwing-vector.json`) keep
