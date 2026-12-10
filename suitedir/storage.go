@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 )
 
 // StorageReport is one app's actual committed usage and requested additional reservation.
@@ -107,4 +108,31 @@ type storageResult struct {
 	Pool      *int64 `json:"pool_bytes"`
 	Used      *int64 `json:"org_used_bytes"`
 	OverSince *int64 `json:"over_since"`
+}
+
+// ErrNoPool is GET /api/suite/storage's 404: a single-tenant install, or no pool this app
+// may show for the user. Show no meter.
+var ErrNoPool = errors.New("suitedir: no storage pool")
+
+// Pool is the user's org storage pool and what every app stores in it.
+type Pool struct{ UsedBytes, PoolBytes int64 }
+
+// StoragePool reads the pool of sub's own org, for the account footer
+// (GET /api/suite/storage?sub=). A display figure, never a write check: use ReportStorage's
+// grant for that. A missing, null or negative figure, or an empty pool, fails the call.
+func (c *Client) StoragePool(ctx context.Context, sub string) (Pool, error) {
+	if sub == "" {
+		return Pool{}, ErrNoPool
+	}
+	var v struct {
+		Pool *int64 `json:"pool_bytes"`
+		Used *int64 `json:"used_bytes"`
+	}
+	if err := c.get(ctx, "storage", url.Values{"sub": {sub}}, &v); err != nil {
+		return Pool{}, err
+	}
+	if v.Pool == nil || v.Used == nil || *v.Pool <= 0 || *v.Used < 0 {
+		return Pool{}, ErrStorageAnswer
+	}
+	return Pool{UsedBytes: *v.Used, PoolBytes: *v.Pool}, nil
 }

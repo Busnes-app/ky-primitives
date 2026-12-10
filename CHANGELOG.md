@@ -13,6 +13,9 @@ Keep unpublished changes separate from tagged releases.
 
 ## Unreleased source changes
 
+- Root: `suitedir.Client.StoragePool` reads the user's org storage pool (KyIdentity
+  `GET /api/suite/storage?sub=`) for the shared account-footer meter; `ErrNoPool` is its 404
+  (single-tenant or nothing to show). Additive; no migration.
 - Root: new `keyringhandoff` package: `ValidatePublicKey` (canonical X-Wing `keyring_pk` only),
   `WithKeyringPK` (authorize URL option) and the `Binding` record. Additive; no migration.
 - Root: `suitedir.Org` decodes optional per-member send entitlements from the org feed.

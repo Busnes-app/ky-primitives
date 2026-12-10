@@ -120,3 +120,55 @@ func TestStorageDoesNotFollowRedirects(t *testing.T) {
 		t.Fatalf("userinfo: %v", err)
 	}
 }
+
+func TestStoragePool(t *testing.T) {
+	var gotSub, gotMethod string
+	c := storageClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if id, key, ok := r.BasicAuth(); !ok || id != "calendar" || key != "storage-test-only" || r.URL.Path != "/api/suite/storage" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		gotSub, gotMethod = r.URL.Query().Get("sub"), r.Method
+		_, _ = w.Write([]byte(`{"pool_bytes":96636764160,"used_bytes":1073741824}`))
+	})
+	p, err := c.StoragePool(context.Background(), "user-1")
+	if err != nil || p != (Pool{UsedBytes: 1 << 30, PoolBytes: 90 << 30}) || gotSub != "user-1" || gotMethod != http.MethodGet {
+		t.Fatalf("pool = %+v, %v (sub %q, %s)", p, err, gotSub, gotMethod)
+	}
+	if _, err := c.StoragePool(context.Background(), ""); !errors.Is(err, ErrNoPool) {
+		t.Fatalf("empty sub: %v", err)
+	}
+}
+
+func TestStoragePoolRefusals(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status int
+		body   string
+		want   error
+	}{
+		"single tenant or no pool": {404, `{"error":"not_found"}`, ErrNoPool},
+		"other 404":                {404, `not found`, nil},
+		"credentials":              {401, `{"error":"invalid_client"}`, ErrUnauthorized},
+		"missing pool":             {200, `{"used_bytes":1}`, ErrStorageAnswer},
+		"null used":                {200, `{"pool_bytes":10,"used_bytes":null}`, ErrStorageAnswer},
+		"negative used":            {200, `{"pool_bytes":10,"used_bytes":-1}`, ErrStorageAnswer},
+		"empty pool":               {200, `{"pool_bytes":0,"used_bytes":0}`, ErrStorageAnswer},
+	} {
+		c := storageClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.status)
+			_, _ = w.Write([]byte(tc.body))
+		})
+		_, err := c.StoragePool(context.Background(), "user-1")
+		if err == nil || tc.want != nil && !errors.Is(err, tc.want) || tc.want == nil && errors.Is(err, ErrNoPool) {
+			t.Errorf("%s: %v, want %v", name, err, tc.want)
+		}
+	}
+	// A POST's 404 is never read as "no pool".
+	c := storageClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(404)
+		_, _ = w.Write([]byte(`{"error":"not_found"}`))
+	})
+	if _, err := c.ReportStorage(context.Background(), storageRequest()); err == nil || errors.Is(err, ErrNoPool) {
+		t.Fatalf("report 404: %v", err)
+	}
+}
