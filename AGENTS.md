@@ -33,6 +33,10 @@ Shared security primitives for the Ky suite. Package contracts and usage live in
   staging; products retain envelope validation, credential generation and native setup.
 - `xwing` wire format (`0x01 ‖ enc ‖ ct`) and `xwing/testdata/vectors.json` are a cross-language
   contract: change them only with a new version byte, and keep `recoverykey` byte-identical.
+- `keyringhandoff.MarshalTranscript`, `HandoffTranscript`, and `keyringhandoff/testdata/vectors.json`
+  are a cross-language contract pinned to ECMAScript `JSON.stringify` UTF-8 bytes (never escaping
+  `/`, `&`, `<`, `>`, non-ASCII, `U+2028`, or `U+2029`) and rejecting invalid UTF-8 / lone
+  UTF-16 surrogates (`U+D800..U+DFFF`).
 - `kt.SafetyNumber` framing, digits and QR text (v1) and `kt/testdata/safety-number.json` are a
   cross-language contract for every app: change them only with a new `SafetyDomain` version.
   `VerifyQR` reads only the digest from a QR, never a peer identifier, URL or key.
