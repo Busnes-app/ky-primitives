@@ -419,6 +419,57 @@ func scanFile(fset *token.FileSet, file *ast.File, pkgConsts map[string]string, 
 			}
 			return
 
+		case *ast.IfStmt:
+			localConsts := maps.Clone(consts)
+			localLoggers := maps.Clone(loggers)
+			if node.Init != nil {
+				applyStmtBindings(node.Init, localConsts, localLoggers, imports.slogAliases)
+				walk(node.Init, localConsts, localLoggers)
+			}
+			walk(node.Cond, localConsts, localLoggers)
+			walk(node.Body, localConsts, localLoggers)
+			if node.Else != nil {
+				walk(node.Else, localConsts, localLoggers)
+			}
+			return
+
+		case *ast.ForStmt:
+			localConsts := maps.Clone(consts)
+			localLoggers := maps.Clone(loggers)
+			if node.Init != nil {
+				applyStmtBindings(node.Init, localConsts, localLoggers, imports.slogAliases)
+				walk(node.Init, localConsts, localLoggers)
+			}
+			walk(node.Cond, localConsts, localLoggers)
+			walk(node.Post, localConsts, localLoggers)
+			walk(node.Body, localConsts, localLoggers)
+			return
+
+		case *ast.SwitchStmt:
+			localConsts := maps.Clone(consts)
+			localLoggers := maps.Clone(loggers)
+			if node.Init != nil {
+				applyStmtBindings(node.Init, localConsts, localLoggers, imports.slogAliases)
+				walk(node.Init, localConsts, localLoggers)
+			}
+			walk(node.Tag, localConsts, localLoggers)
+			walk(node.Body, localConsts, localLoggers)
+			return
+
+		case *ast.TypeSwitchStmt:
+			localConsts := maps.Clone(consts)
+			localLoggers := maps.Clone(loggers)
+			if node.Init != nil {
+				applyStmtBindings(node.Init, localConsts, localLoggers, imports.slogAliases)
+				walk(node.Init, localConsts, localLoggers)
+			}
+			if node.Assign != nil {
+				applyStmtBindings(node.Assign, localConsts, localLoggers, imports.slogAliases)
+				walk(node.Assign, localConsts, localLoggers)
+			}
+			walk(node.Body, localConsts, localLoggers)
+			return
+
 		case *ast.RangeStmt:
 			localConsts := maps.Clone(consts)
 			if node.Tok == token.DEFINE {
@@ -433,32 +484,7 @@ func scanFile(fset *token.FileSet, file *ast.File, pkgConsts map[string]string, 
 			localConsts := maps.Clone(consts)
 			localLoggers := maps.Clone(loggers)
 			for _, stmt := range node.List {
-				switch s := stmt.(type) {
-				case *ast.DeclStmt:
-					if gd, ok := s.Decl.(*ast.GenDecl); ok {
-						switch gd.Tok {
-						case token.CONST:
-							collectConstSpecs(gd, localConsts)
-						case token.VAR:
-							shadowVarSpecs(gd, localConsts)
-						}
-					}
-				case *ast.AssignStmt:
-					if s.Tok == token.DEFINE {
-						for _, lhs := range s.Lhs {
-							shadowExpr(lhs, localConsts)
-						}
-					}
-					for i, lhs := range s.Lhs {
-						id, ok := lhs.(*ast.Ident)
-						if !ok || id.Name == "_" || i >= len(s.Rhs) {
-							continue
-						}
-						if looksLikeLogger(s.Rhs[i], imports.slogAliases, localLoggers) {
-							localLoggers[id.Name] = true
-						}
-					}
-				}
+				applyStmtBindings(stmt, localConsts, localLoggers, imports.slogAliases)
 				walk(stmt, localConsts, localLoggers)
 			}
 			return
@@ -585,6 +611,35 @@ func shadowVarSpecs(gd *ast.GenDecl, consts map[string]string) {
 func shadowExpr(expr ast.Expr, consts map[string]string) {
 	if id, ok := expr.(*ast.Ident); ok {
 		delete(consts, id.Name)
+	}
+}
+
+func applyStmtBindings(stmt ast.Stmt, consts map[string]string, loggers map[string]bool, slogAliases map[string]bool) {
+	switch s := stmt.(type) {
+	case *ast.DeclStmt:
+		if gd, ok := s.Decl.(*ast.GenDecl); ok {
+			switch gd.Tok {
+			case token.CONST:
+				collectConstSpecs(gd, consts)
+			case token.VAR:
+				shadowVarSpecs(gd, consts)
+			}
+		}
+	case *ast.AssignStmt:
+		if s.Tok == token.DEFINE {
+			for _, lhs := range s.Lhs {
+				shadowExpr(lhs, consts)
+			}
+		}
+		for i, lhs := range s.Lhs {
+			id, ok := lhs.(*ast.Ident)
+			if !ok || id.Name == "_" || i >= len(s.Rhs) {
+				continue
+			}
+			if looksLikeLogger(s.Rhs[i], slogAliases, loggers) {
+				loggers[id.Name] = true
+			}
+		}
 	}
 }
 

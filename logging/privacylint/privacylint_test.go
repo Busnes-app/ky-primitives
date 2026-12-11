@@ -216,6 +216,25 @@ func emitVarShadow() {
 	var key = "status"
 	slog.Info("event", key, "password")
 }
+
+func emitInitScopes(enabled bool, x any) {
+	if key := "status"; enabled {
+		slog.Info("event", key, "ok")
+	} else {
+		slog.Info("event", key, "fallback")
+	}
+	for key := "status"; enabled; enabled = false {
+		slog.Info("event", key, "loop")
+	}
+	switch key := "status"; key {
+	case "status":
+		slog.Info("event", key, "switch")
+	}
+	switch key := x.(type) {
+	case string:
+		slog.Info("event", key, "typeswitch")
+	}
+}
 `
 	if err := os.WriteFile(filepath.Join(dir, "shadow.go"), []byte(src), 0o600); err != nil {
 		t.Fatal(err)
