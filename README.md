@@ -40,7 +40,8 @@ Each package's contract, the flaws it replaced and the tests that pin it are in 
 | [`recoverycode`](docs/RECOVERY.md#recoverycode) | One-time codes that bypass every other factor, so their strength is the account's strength. |
 | [`recoveryclient`](docs/RECOVERY.md#recoveryclient) | The product side of the suite's backup contract with KyRecovery. |
 | [`auditchain`](docs/AUDIT-AND-LOGGING.md#auditchain) | Builds and verifies a tamper-evident hash chain over audit records. |
-| [`logging`](docs/AUDIT-AND-LOGGING.md#logging) | Emits JSON lines on stderr. |
+| [`iphash`](iphash/iphash.go) | Ephemeral 24-hour-rotating in-memory keyed IP hasher (`iph_...`) for correlation without logging raw client IPs. |
+| [`logging`](docs/AUDIT-AND-LOGGING.md#logging) | Emits JSON lines on stderr (with reusable `logging/privacylint` AST guard for CI). |
 | [`health`](docs/AUDIT-AND-LOGGING.md#health) | Serves `/healthz` in the suite's one shape, `ky.health/1`, which kyPulse reads. |
 | [`password`](docs/CREDENTIALS.md#password) | Hashes and verifies passwords with Argon2id. |
 | [`totp`](docs/CREDENTIALS.md#totp) | RFC 6238 one-time passwords. |
