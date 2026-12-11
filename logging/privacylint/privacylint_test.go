@@ -30,8 +30,18 @@ var (
 	f11 = logging.DeclareString("APIKey")
 	f12 = logging.DeclareString("PasswordHash")
 	f13 = logging.DeclareString("QName")
+	f14 = logging.DeclareString("peer_ip")
+	f15 = logging.DeclareString("sourceIP")
+	f16 = logging.DeclareString("message_body")
+	f17 = logging.DeclareString("requestBody")
+	f18 = logging.DeclareString("recovery_share")
+	f19 = logging.DeclareString("custodianShare")
 	ok1 = logging.DeclareString("ip_hash")
 	ok2 = logging.DeclareString("ipHash")
+	ok3 = logging.DeclareString("ip_bucket")
+	ok4 = logging.DeclareInt("share_index")
+	ok5 = logging.DeclareInt("total_shares")
+	ok6 = logging.DeclareInt("body_bytes")
 )
 
 func emit() {
@@ -40,8 +50,13 @@ func emit() {
 		"userID", "u_1",
 		"ip_hash", "iph_0123456789abcdef",
 		"ipHash", "iph_0123456789abcdef",
+		"ip_bucket", "iph_0123456789abcdef",
 		"reason_code", "timeout",
 		"share_index", 1,
+		"share_count", 3,
+		"total_shares", 5,
+		"body_bytes", 128,
+		"body_size", 128,
 	)
 }
 `
@@ -55,19 +70,25 @@ func emit() {
 	}
 
 	want := map[string]bool{
-		"session_token": true,
-		"password_hash": true,
-		"recovery_code": true,
-		"capsule_key":   true,
-		"qname":         true,
-		"refresh_token": true,
-		"client_secret": true,
-		"userEmail":     true,
-		"sessionToken":  true,
-		"remoteIP":      true,
-		"APIKey":        true,
-		"PasswordHash":  true,
-		"QName":         true,
+		"session_token":  true,
+		"password_hash":  true,
+		"recovery_code":  true,
+		"capsule_key":    true,
+		"qname":          true,
+		"refresh_token":  true,
+		"client_secret":  true,
+		"userEmail":      true,
+		"sessionToken":   true,
+		"remoteIP":       true,
+		"APIKey":         true,
+		"PasswordHash":   true,
+		"QName":          true,
+		"peer_ip":        true,
+		"sourceIP":       true,
+		"message_body":   true,
+		"requestBody":    true,
+		"recovery_share": true,
+		"custodianShare": true,
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d violations %v, want %d", len(got), got, len(want))
@@ -200,13 +221,21 @@ func TestScanDirAvoidsFalsePositivesOnDynamicKeysShadowingAndRebinding(t *testin
 	dir := t.TempDir()
 	src := `package sample
 
-import "log/slog"
+import (
+	"log/slog"
+
+	"github.com/Busnes-app/ky-primitives/logging"
+)
 
 const key = "email"
 
 type unrelatedClient struct{}
 
-func (unrelatedClient) With(k, v string) {}
+func (unrelatedClient) With(k, v string)        {}
+func (unrelatedClient) Info(msg string, a ...any) {}
+func (unrelatedClient) DeclareString(k string)   {}
+
+var _ = logging.DeclareString("safe_field")
 
 func emitParam(key string) {
 	slog.Info("event", key, "value")
@@ -275,6 +304,20 @@ func emitReboundNonLogger() {
 		sink.With("email", "a@b.c")
 	}
 }
+
+func emitShadowedImports() {
+	// Shadowing imported package identifiers with local variables must not trigger the alias fallback.
+	slog := unrelatedClient{}
+	slog.Info("event", "email", "a@b.c")
+
+	logging := unrelatedClient{}
+	logging.DeclareString("email")
+}
+
+func emitConcreteNonStringBeforeSafeKey() {
+	// Concrete int consumes 1 slot (!BADKEY); "safe_key" is the key and "email" is its value.
+	slog.Info("event", 42, "safe_key", "email")
+}
 `
 	if err := os.WriteFile(filepath.Join(dir, "shadow.go"), []byte(src), 0o600); err != nil {
 		t.Fatal(err)
@@ -319,6 +362,217 @@ func f() {
 	}
 	if len(got) != 1 || got[0].Key != "folderName" {
 		t.Fatalf("got violations %v, want only folderName", got)
+	}
+}
+
+func TestScanDirResolvesLocalImportsAndFailsClosed(t *testing.T) {
+	t.Run("resolves_local_constants_and_wrapper_loggers", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/testapp\n\ngo 1.24\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		keysDir := filepath.Join(dir, "keys")
+		appDir := filepath.Join(dir, "app")
+		if err := os.MkdirAll(keysDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(appDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		keysSrc := `package keys
+
+import "log/slog"
+
+const BadEmailKey = "email"
+
+type AuditLogger struct{}
+
+func (*AuditLogger) Info(msg string, args ...any) {}
+
+type EmbeddedService struct {
+	*slog.Logger
+}
+`
+		appSrc := `package app
+
+import (
+	"log/slog"
+
+	"example.com/testapp/keys"
+)
+
+func emit(l *keys.AuditLogger, svc *keys.EmbeddedService) {
+	slog.Info("const-from-local-pkg", keys.BadEmailKey, "a@b.c")
+	l.Info("wrapper-from-local-pkg", "peer_ip", "1.2.3.4")
+	_ = svc.With("session_token", "tok")
+}
+`
+		if err := os.WriteFile(filepath.Join(keysDir, "keys.go"), []byte(keysSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(appDir, "app.go"), []byte(appSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := ScanDir(dir, Options{})
+		if err != nil {
+			t.Fatalf("ScanDir: %v", err)
+		}
+		want := map[string]bool{
+			"email":         true,
+			"peer_ip":       true,
+			"session_token": true,
+		}
+		if len(got) != len(want) {
+			t.Fatalf("got %d violations %v, want %d", len(got), got, len(want))
+		}
+		for _, v := range got {
+			if !want[v.Key] {
+				t.Errorf("unexpected violation: %s", v)
+			}
+			delete(want, v.Key)
+		}
+		for missing := range want {
+			t.Errorf("missed violation %q", missing)
+		}
+	})
+
+	t.Run("fails_closed_on_missing_local_import", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/testapp\n\ngo 1.24\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		appSrc := `package app
+
+import (
+	"log/slog"
+
+	"example.com/testapp/missing"
+)
+
+func emit() {
+	slog.Info("x", missing.Key, "v")
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "app.go"), []byte(appSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ScanDir(dir, Options{}); err == nil {
+			t.Fatal("ScanDir succeeded with missing module-local import; want fail-closed error")
+		}
+	})
+
+	t.Run("fails_closed_on_unresolved_imported_key", func(t *testing.T) {
+		dir := t.TempDir()
+		appSrc := `package app
+
+import (
+	"log/slog"
+
+	"example.com/unresolvable/extkeys"
+)
+
+const aliasKey = extkeys.SecretKey
+
+func emit() {
+	slog.Info("x", aliasKey, "v")
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "app.go"), []byte(appSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ScanDir(dir, Options{}); err == nil {
+			t.Fatal("ScanDir succeeded with unresolved imported key constant; want fail-closed error")
+		}
+	})
+}
+
+func TestScanDirScansAfterAmbiguousVariadicArgs(t *testing.T) {
+	dir := t.TempDir()
+	src := `package sample
+
+import "log/slog"
+
+func emit(a any, b any) {
+	slog.Info("after-any", a, "email", "a@b.c")
+	slog.Info("after-two-anys", a, b, "peer_ip", "1.2.3.4")
+	slog.Info("after-int", 123, "password", "secret")
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "ambig.go"), []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ScanDir(dir, Options{})
+	if err != nil {
+		t.Fatalf("ScanDir: %v", err)
+	}
+	want := map[string]bool{
+		"email":    true,
+		"peer_ip":  true,
+		"password": true,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d violations %v, want %d", len(got), got, len(want))
+	}
+	for _, v := range got {
+		if !want[v.Key] {
+			t.Errorf("unexpected violation: %s", v)
+		}
+		delete(want, v.Key)
+	}
+	for missing := range want {
+		t.Errorf("missed violation %q", missing)
+	}
+}
+
+func TestScanDirCatchesDotImportedLoggingCalls(t *testing.T) {
+	dir := t.TempDir()
+	src := `package sample
+
+import (
+	. "log/slog"
+
+	. "github.com/Busnes-app/ky-primitives/logging"
+)
+
+var badDecl = DeclareString("recovery_share")
+
+func emit() {
+	Info("dot-info", "peer_ip", "1.2.3.4")
+	_ = String("message_body", "hi")
+	_ = Attr{Key: "user_agent", Value: StringValue("Mozilla")}
+	_ = Group("meta", "email", "a@b.c")
+
+	// Shadowing a dot-imported function with a local closure must not trigger a false positive.
+	Warn := func(msg string, args ...any) {}
+	Warn("shadowed", "password", "secret")
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "dot.go"), []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ScanDir(dir, Options{})
+	if err != nil {
+		t.Fatalf("ScanDir: %v", err)
+	}
+	want := map[string]bool{
+		"recovery_share": true,
+		"peer_ip":        true,
+		"message_body":   true,
+		"user_agent":     true,
+		"email":          true,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d violations %v, want %d", len(got), got, len(want))
+	}
+	for _, v := range got {
+		if !want[v.Key] {
+			t.Errorf("unexpected violation: %s", v)
+		}
+		delete(want, v.Key)
+	}
+	for missing := range want {
+		t.Errorf("missed violation %q", missing)
 	}
 }
 

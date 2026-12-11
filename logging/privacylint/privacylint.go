@@ -7,8 +7,10 @@
 package privacylint
 
 import (
+	"bufio"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/constant"
 	"go/importer"
 	"go/parser"
@@ -16,6 +18,7 @@ import (
 	"go/types"
 	"io/fs"
 	"maps"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -96,23 +99,55 @@ func DefaultForbiddenKeys() map[string]string {
 	}
 }
 
+// defaultAllowedKeys are narrow built-in exemptions for approved non-PII, non-secret
+// suite vocabulary keys whose compound tokens would otherwise match a forbidden term.
+// ExtraForbidden overrides these; AllowKeys adds more.
+var defaultAllowedKeys = map[string]bool{
+	"ip_hash":         true,
+	"ip_bucket":       true,
+	"ip_hash_bucket":  true,
+	"share_index":     true,
+	"share_count":     true,
+	"share_threshold": true,
+	"total_shares":    true,
+	"body_bytes":      true,
+	"body_size":       true,
+	"body_len":        true,
+	"body_length":     true,
+}
+
 var forbiddenSingleTokens = map[string]string{
+	"ip":            "raw IP addresses must not be logged; use ip_hash from ky-primitives/iphash",
+	"ips":           "raw IP addresses must not be logged; use ip_hash from ky-primitives/iphash",
 	"password":      "credentials must never be logged",
+	"passwords":     "credentials must never be logged",
 	"passwd":        "credentials must never be logged",
 	"secret":        "secrets must never be logged",
+	"secrets":       "secrets must never be logged",
 	"token":         "tokens must never be logged",
+	"tokens":        "tokens must never be logged",
 	"credential":    "credentials must never be logged",
 	"credentials":   "credentials must never be logged",
 	"authorization": "Authorization headers carry credentials",
 	"cookie":        "cookies carry session credentials",
 	"cookies":       "cookies carry session credentials",
 	"email":         "email addresses are PII; log opaque user_id instead",
+	"emails":        "email addresses are PII; log opaque user_id instead",
 	"username":      "usernames are PII; log opaque user_id instead",
+	"usernames":     "usernames are PII; log opaque user_id instead",
 	"qname":         "DNS query names are browsing-history PII",
 	"sender":        "sender addresses are correspondence PII",
+	"senders":       "sender addresses are correspondence PII",
 	"recipient":     "recipient addresses are correspondence PII",
+	"recipients":    "recipient addresses are correspondence PII",
 	"subject":       "subject lines are user content",
+	"subjects":      "subject lines are user content",
+	"body":          "message bodies are user content",
+	"bodies":        "message bodies are user content",
 	"snippet":       "message snippets are user content",
+	"snippets":      "message snippets are user content",
+	"share":         "custodian share values must never be logged",
+	"shares":        "custodian share values must never be logged",
 }
 
 var forbiddenSubstrings = []struct {
@@ -194,11 +229,15 @@ type ruleSet struct {
 
 func newRuleSet(opts Options) ruleSet {
 	exact := DefaultForbiddenKeys()
+	allow := maps.Clone(defaultAllowedKeys)
 	for k, why := range opts.ExtraForbidden {
-		exact[normalizeKey(k)] = why
-		exact[strings.ToLower(strings.TrimSpace(k))] = why
+		raw := strings.ToLower(strings.TrimSpace(k))
+		norm := normalizeKey(k)
+		exact[raw] = why
+		exact[norm] = why
+		delete(allow, raw)
+		delete(allow, norm)
 	}
-	allow := make(map[string]bool, len(opts.AllowKeys)*2)
 	for _, a := range opts.AllowKeys {
 		raw := strings.ToLower(strings.TrimSpace(a))
 		norm := normalizeKey(a)
@@ -276,9 +315,18 @@ func AssertNoPIIFields(t testing.TB, root string, opts Options) {
 	}
 }
 
-// ScanDir walks non-test Go files under root, type-checks each package with go/types,
-// and returns every forbidden log field usage.
+// ScanDir walks non-test Go files under root, type-checks each package with go/types
+// using a module-aware source importer, and returns every forbidden log field usage.
 func ScanDir(root string, opts Options) ([]Violation, error) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return nil, fmt.Errorf("resolve root %q: %w", root, err)
+	}
+	modRoot, modPath, err := findModule(absRoot)
+	if err != nil {
+		return nil, err
+	}
+
 	rules := newRuleSet(opts)
 	skipSet := make(map[string]bool, len(opts.SkipDirs))
 	for _, d := range opts.SkipDirs {
@@ -292,21 +340,22 @@ func ScanDir(root string, opts Options) ([]Violation, error) {
 
 	fset := token.NewFileSet()
 	byPkg := make(map[pkgKey][]*ast.File)
+	dirByRel := make(map[string]string)
 	var pkgOrder []pkgKey
 
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		if d.IsDir() {
-			if path == root {
+			if path == absRoot {
 				return nil
 			}
 			name := d.Name()
 			if name == "testdata" || name == "vendor" || strings.HasPrefix(name, ".") {
 				return fs.SkipDir
 			}
-			rel, relErr := filepath.Rel(root, path)
+			rel, relErr := filepath.Rel(absRoot, path)
 			if relErr == nil && (skipSet[name] || skipSet[filepath.ToSlash(rel)]) {
 				return fs.SkipDir
 			}
@@ -319,7 +368,11 @@ func ScanDir(root string, opts Options) ([]Violation, error) {
 		if err != nil {
 			return fmt.Errorf("parse %s: %w", path, err)
 		}
-		k := pkgKey{dir: filepath.Dir(path), pkg: file.Name.Name}
+		dir := filepath.Dir(path)
+		if rel, relErr := filepath.Rel(absRoot, dir); relErr == nil {
+			dirByRel[filepath.ToSlash(rel)] = dir
+		}
+		k := pkgKey{dir: dir, pkg: file.Name.Name}
 		if _, seen := byPkg[k]; !seen {
 			pkgOrder = append(pkgOrder, k)
 		}
@@ -330,38 +383,350 @@ func ScanDir(root string, opts Options) ([]Violation, error) {
 		return nil, err
 	}
 
-	stdImporter := importer.Default()
+	imp := newLocalImporter(fset, modRoot, modPath, dirByRel)
+
 	var violations []Violation
 	for _, k := range pkgOrder {
 		files := byPkg[k]
-		info := &types.Info{
-			Types:      make(map[ast.Expr]types.TypeAndValue),
-			Defs:       make(map[*ast.Ident]types.Object),
-			Uses:       make(map[*ast.Ident]types.Object),
-			Selections: make(map[*ast.SelectorExpr]*types.Selection),
+		active, excluded := partitionBuildFiles(k.dir, files, fset)
+
+		checkBatch := func(batch []*ast.File) error {
+			info := &types.Info{
+				Types:      make(map[ast.Expr]types.TypeAndValue),
+				Defs:       make(map[*ast.Ident]types.Object),
+				Uses:       make(map[*ast.Ident]types.Object),
+				Selections: make(map[*ast.SelectorExpr]*types.Selection),
+			}
+			conf := types.Config{
+				Importer:                 imp,
+				Error:                    func(error) {}, // third-party modules may be absent from gc archives
+				DisableUnusedImportCheck: true,
+			}
+			_, _ = conf.Check(k.pkg, fset, batch, info)
+			if err := imp.firstLocalError(); err != nil {
+				return err
+			}
+			for _, file := range batch {
+				found, scanErr := scanFile(fset, file, info, rules, imp.failedImports)
+				if scanErr != nil {
+					return scanErr
+				}
+				violations = append(violations, found...)
+			}
+			return nil
 		}
-		conf := types.Config{
-			Importer:                 stdImporter,
-			Error:                    func(error) {}, // partial type info still resolves stdlib log/slog and local consts
-			DisableUnusedImportCheck: true,
-		}
-		_, _ = conf.Check(k.pkg, fset, files, info)
-		for _, file := range files {
-			violations = append(violations, scanFile(fset, file, info, rules)...)
+
+		if len(active) > 0 {
+			if err := checkBatch(active); err != nil {
+				return nil, err
+			}
+			for _, f := range excluded {
+				if err := checkBatch([]*ast.File{f}); err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			if err := checkBatch(files); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return violations, nil
 }
 
+// partitionBuildFiles splits a package's parsed files into those matching build.Default
+// and those excluded by build tags (e.g. non-host OS or newer Go version files), so
+// cross-platform packages type-check cleanly without redeclaration collisions while
+// still scanning every source file.
+func partitionBuildFiles(dir string, files []*ast.File, fset *token.FileSet) (active, excluded []*ast.File) {
+	for _, f := range files {
+		name := filepath.Base(fset.Position(f.Pos()).Filename)
+		match, err := build.Default.MatchFile(dir, name)
+		if err == nil && match {
+			active = append(active, f)
+		} else {
+			excluded = append(excluded, f)
+		}
+	}
+	return active, excluded
+}
+
+// findModule walks upward from dir looking for go.mod and returns the module root
+// directory and declared module path. If no go.mod is found, both strings are empty.
+func findModule(dir string) (string, string, error) {
+	cur := dir
+	for {
+		modFile := filepath.Join(cur, "go.mod")
+		f, err := os.Open(modFile)
+		if err == nil {
+			modPath, parseErr := parseModulePath(f)
+			_ = f.Close()
+			if parseErr != nil {
+				return "", "", fmt.Errorf("parse %s: %w", modFile, parseErr)
+			}
+			return cur, modPath, nil
+		}
+		if !os.IsNotExist(err) {
+			return "", "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", "", nil
+		}
+		cur = parent
+	}
+}
+
+func parseModulePath(f *os.File) (string, error) {
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = strings.TrimSpace(line[:i])
+		}
+		if !strings.HasPrefix(line, "module ") && !strings.HasPrefix(line, "module\t") {
+			continue
+		}
+		rest := strings.TrimSpace(line[len("module"):])
+		if strings.HasPrefix(rest, `"`) {
+			unquoted, err := strconv.Unquote(rest)
+			if err != nil {
+				return "", err
+			}
+			return unquoted, nil
+		}
+		fields := strings.Fields(rest)
+		if len(fields) > 0 {
+			return fields[0], nil
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return "", err
+	}
+	return "", nil
+}
+
+// localImporter resolves stdlib packages via importer.Default(), module-local packages
+// directly from Go source under modRoot, and provides a synthetic fallback package for
+// ky-primitives/logging so downstream repos resolve Declare* calls even without compiled
+// module archives.
+type localImporter struct {
+	fset          *token.FileSet
+	std           types.Importer
+	modRoot       string
+	modPath       string
+	dirByRel      map[string]string
+	loaded        map[string]*types.Package
+	inProgress    map[string]bool
+	localErrs     map[string]error
+	failedImports map[string]error
+}
+
+func newLocalImporter(fset *token.FileSet, modRoot, modPath string, dirByRel map[string]string) *localImporter {
+	return &localImporter{
+		fset:          fset,
+		std:           importer.Default(),
+		modRoot:       modRoot,
+		modPath:       modPath,
+		dirByRel:      dirByRel,
+		loaded:        make(map[string]*types.Package),
+		inProgress:    make(map[string]bool),
+		localErrs:     make(map[string]error),
+		failedImports: make(map[string]error),
+	}
+}
+
+func (li *localImporter) isModuleLocal(importPath string) bool {
+	if li.modPath == "" {
+		return false
+	}
+	return importPath == li.modPath || strings.HasPrefix(importPath, li.modPath+"/")
+}
+
+func (li *localImporter) firstLocalError() error {
+	for path, err := range li.localErrs {
+		return fmt.Errorf("resolve local import %q: %w", path, err)
+	}
+	return nil
+}
+
+func (li *localImporter) Import(importPath string) (*types.Package, error) {
+	if pkg, ok := li.loaded[importPath]; ok {
+		return pkg, nil
+	}
+	if err, ok := li.localErrs[importPath]; ok {
+		return nil, err
+	}
+
+	// 1. Module-local packages are loaded directly from source; any failure is recorded
+	// so ScanDir fails closed rather than silently missing imported constants or loggers.
+	if li.isModuleLocal(importPath) {
+		rel := strings.TrimPrefix(importPath, li.modPath)
+		rel = strings.TrimPrefix(rel, "/")
+		dir := li.modRoot
+		if rel != "" {
+			dir = filepath.Join(li.modRoot, filepath.FromSlash(rel))
+		}
+		pkg, err := li.loadFromDir(importPath, dir)
+		if err != nil {
+			li.localErrs[importPath] = err
+			li.failedImports[importPath] = err
+			return nil, err
+		}
+		return pkg, nil
+	}
+
+	// 2. When scanning a fixture without go.mod, match an unambiguous relative subdir.
+	if li.modPath == "" {
+		if dir, ok := li.matchUniqueSubdir(importPath); ok {
+			pkg, err := li.loadFromDir(importPath, dir)
+			if err != nil {
+				li.localErrs[importPath] = err
+				li.failedImports[importPath] = err
+				return nil, err
+			}
+			return pkg, nil
+		}
+	}
+
+	// 3. Stdlib and compiled packages via importer.Default().
+	pkg, err := li.std.Import(importPath)
+	if err == nil {
+		li.loaded[importPath] = pkg
+		return pkg, nil
+	}
+
+	// 4. Synthetic fallback for ky-primitives/logging in downstream consumer repos so
+	// both qualified and dot-imported Declare* calls resolve through go/types.
+	if importPath == loggingImportPath {
+		pkg = syntheticLoggingPackage()
+		li.loaded[importPath] = pkg
+		return pkg, nil
+	}
+
+	li.failedImports[importPath] = err
+	return nil, err
+}
+
+func (li *localImporter) matchUniqueSubdir(importPath string) (string, bool) {
+	var match string
+	for rel, dir := range li.dirByRel {
+		if rel == "." {
+			continue
+		}
+		if importPath == rel || strings.HasSuffix(importPath, "/"+rel) {
+			if match != "" && match != dir {
+				return "", false
+			}
+			match = dir
+		}
+	}
+	return match, match != ""
+}
+
+func (li *localImporter) loadFromDir(importPath, dir string) (*types.Package, error) {
+	if li.inProgress[importPath] {
+		return nil, fmt.Errorf("import cycle involving %q", importPath)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var allFiles, activeFiles []*ast.File
+	var pkgName string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		file, parseErr := parser.ParseFile(li.fset, full, nil, 0)
+		if parseErr != nil {
+			return nil, fmt.Errorf("parse %s: %w", full, parseErr)
+		}
+		if pkgName == "" {
+			pkgName = file.Name.Name
+		}
+		if file.Name.Name != pkgName {
+			continue
+		}
+		allFiles = append(allFiles, file)
+		if match, matchErr := build.Default.MatchFile(dir, name); matchErr == nil && match {
+			activeFiles = append(activeFiles, file)
+		}
+	}
+	if len(allFiles) == 0 {
+		return nil, fmt.Errorf("no Go source files in %s", dir)
+	}
+	files := activeFiles
+	if len(files) == 0 {
+		files = allFiles
+	}
+
+	li.inProgress[importPath] = true
+	defer delete(li.inProgress, importPath)
+
+	conf := types.Config{
+		Importer:                 li,
+		Error:                    func(error) {},
+		DisableUnusedImportCheck: true,
+	}
+	pkg, _ := conf.Check(importPath, li.fset, files, nil)
+	if pkg == nil {
+		return nil, fmt.Errorf("failed to type-check %s", dir)
+	}
+	li.loaded[importPath] = pkg
+	return pkg, nil
+}
+
+func syntheticLoggingPackage() *types.Package {
+	pkg := types.NewPackage(loggingImportPath, "logging")
+	fieldName := types.NewTypeName(token.NoPos, pkg, "Field", nil)
+	fieldType := types.NewNamed(fieldName, types.NewStruct(nil, nil), nil)
+	pkg.Scope().Insert(fieldName)
+
+	strParam := types.NewTuple(types.NewVar(token.NoPos, pkg, "name", types.Typ[types.String]))
+	addDeclare := func(fnName string, argType types.Type) {
+		ctorSig := types.NewSignatureType(
+			nil, nil, nil,
+			types.NewTuple(types.NewVar(token.NoPos, pkg, "v", argType)),
+			types.NewTuple(types.NewVar(token.NoPos, pkg, "", fieldType)),
+			false,
+		)
+		sig := types.NewSignatureType(
+			nil, nil, nil,
+			strParam,
+			types.NewTuple(types.NewVar(token.NoPos, pkg, "", ctorSig)),
+			false,
+		)
+		pkg.Scope().Insert(types.NewFunc(token.NoPos, pkg, fnName, sig))
+	}
+	addDeclare("DeclareString", types.Typ[types.String])
+	addDeclare("DeclareInt", types.Typ[types.Int64])
+	addDeclare("DeclareBool", types.Typ[types.Bool])
+	addDeclare("DeclareTime", types.Universe.Lookup("any").Type())
+	addDeclare("DeclareDuration", types.Typ[types.Int64])
+	pkg.MarkComplete()
+	return pkg
+}
+
 type fileImports struct {
 	slogAliases    map[string]bool
 	loggingAliases map[string]bool
+	slogDot        bool
+	loggingDot     bool
+	byLocalName    map[string]string // local import alias (or default pkg base name) -> import path
+	dotPaths       []string
 }
 
 func parseImports(file *ast.File) fileImports {
 	fi := fileImports{
 		slogAliases:    make(map[string]bool),
 		loggingAliases: make(map[string]bool),
+		byLocalName:    make(map[string]string),
 	}
 	for _, imp := range file.Imports {
 		path, err := strconv.Unquote(imp.Path.Value)
@@ -371,68 +736,139 @@ func parseImports(file *ast.File) fileImports {
 		alias := ""
 		if imp.Name != nil {
 			alias = imp.Name.Name
-			if alias == "_" || alias == "." {
+			if alias == "_" {
+				continue
+			}
+			if alias == "." {
+				fi.dotPaths = append(fi.dotPaths, path)
+				if path == slogImportPath {
+					fi.slogDot = true
+				} else if path == loggingImportPath {
+					fi.loggingDot = true
+				}
 				continue
 			}
 		}
+		localName := alias
+		if localName == "" {
+			if slash := strings.LastIndexByte(path, '/'); slash >= 0 {
+				localName = path[slash+1:]
+			} else {
+				localName = path
+			}
+		}
+		fi.byLocalName[localName] = path
 		switch path {
 		case slogImportPath:
-			if alias == "" {
-				alias = "slog"
-			}
-			fi.slogAliases[alias] = true
+			fi.slogAliases[localName] = true
 		case loggingImportPath:
-			if alias == "" {
-				alias = "logging"
-			}
-			fi.loggingAliases[alias] = true
+			fi.loggingAliases[localName] = true
 		}
 	}
 	return fi
 }
 
-func scanFile(fset *token.FileSet, file *ast.File, info *types.Info, rules ruleSet) []Violation {
+type violationKey struct {
+	pos token.Pos
+	key string
+}
+
+func scanFile(fset *token.FileSet, file *ast.File, info *types.Info, rules ruleSet, failedImports map[string]error) ([]Violation, error) {
 	imports := parseImports(file)
 	var out []Violation
+	seen := make(map[violationKey]bool)
+	var firstErr error
+
+	recordErr := func(err error) {
+		if firstErr == nil && err != nil {
+			firstErr = err
+		}
+	}
+
+	checkUnresolved := func(expr ast.Expr) {
+		if err := unresolvedKeyError(fset, expr, info, imports, failedImports); err != nil {
+			recordErr(err)
+		}
+	}
 
 	checkKey := func(expr ast.Expr) {
 		key, ok := evalTypedString(expr, info)
 		if !ok {
+			checkUnresolved(expr)
 			return
 		}
 		if why, bad := rules.check(key); bad {
-			out = append(out, Violation{
-				Position: fset.Position(expr.Pos()),
-				Key:      key,
-				Reason:   why,
-			})
+			vk := violationKey{pos: expr.Pos(), key: key}
+			if !seen[vk] {
+				seen[vk] = true
+				out = append(out, Violation{
+					Position: fset.Position(expr.Pos()),
+					Key:      key,
+					Reason:   why,
+				})
+			}
 		}
 	}
 
 	scanKVArgs := func(args []ast.Expr, start int) {
-		for i := start; i < len(args); {
+		visited := make([]bool, len(args)+1)
+		var walk func(i int)
+		walk = func(i int) {
+			if i >= len(args) || visited[i] {
+				return
+			}
+			visited[i] = true
 			arg := args[i]
-			if isSlogAttrArg(arg, info, imports.slogAliases) {
-				i++
-				continue
+			if isSlogAttrArg(arg, info, imports) {
+				walk(i + 1)
+				return
 			}
-			if isStringArg(arg, info) {
+			if isPlainStringArg(arg, info) {
 				checkKey(arg)
-				i += 2
-				continue
+				walk(i + 2)
+				return
 			}
-			// Neither a slog.Attr nor a statically known string (e.g. an untyped `any`
-			// variable whose runtime value could be either a 1-slot Attr or a 2-slot key).
-			// Stop positional KV scanning here to avoid misaligning subsequent arguments;
-			// nested slog.Attr literals/constructors are still inspected by ast.Inspect.
-			break
+			if isNamedStringArg(arg, info) {
+				// Named string types evaluate as strings in constant expressions but hit
+				// slog's default (!BADKEY, 1-slot) branch at runtime; inspect as key and
+				// explore both alignments.
+				checkKey(arg)
+				walk(i + 1)
+				walk(i + 2)
+				return
+			}
+			if isDefinitelyNonStringNonAttr(arg, info) {
+				// slog turns concrete non-string, non-Attr values into a single !BADKEY attr.
+				walk(i + 1)
+				return
+			}
+			// Ambiguous argument (e.g. interface/any or unresolved type): at runtime slog
+			// consumes 1 slot (Attr or !BADKEY) or 2 slots (string key + value). Explore
+			// both valid alignments in O(n) via visited.
+			checkUnresolved(arg)
+			walk(i + 1)
+			walk(i + 2)
+		}
+		walk(start)
+	}
+
+	handleSlogFunc := func(name string, args []ast.Expr) {
+		if slogAttrConstructors[name] && len(args) >= 1 {
+			checkKey(args[0])
+			if name == "Group" {
+				scanKVArgs(args, 1)
+			}
+			return
+		}
+		if start, ok := slogKVFuncs[name]; ok && len(args) > start {
+			scanKVArgs(args, start)
 		}
 	}
 
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.CompositeLit:
-			if isSlogAttrType(info.TypeOf(node)) || isSlogAttrCompositeAST(node, imports.slogAliases) {
+			if isSlogAttrType(info.TypeOf(node)) || isSlogAttrCompositeAST(node, info, imports) {
 				for idx, elt := range node.Elts {
 					if kv, ok := elt.(*ast.KeyValueExpr); ok {
 						if id, ok := kv.Key.(*ast.Ident); ok && id.Name == "Key" {
@@ -445,69 +881,129 @@ func scanFile(fset *token.FileSet, file *ast.File, info *types.Info, rules ruleS
 			}
 
 		case *ast.CallExpr:
-			sel, ok := node.Fun.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			name := sel.Sel.Name
-
-			// 1. ky-primitives/logging.Declare*(key)
-			if declareConstructors[name] && len(node.Args) >= 1 && isLoggingCall(sel, info, imports.loggingAliases) {
-				checkKey(node.Args[0])
-				return true
-			}
-
-			// 2. log/slog package functions (including aliased imports)
-			if isSlogPkgCall(sel, info, imports.slogAliases) {
-				if slogAttrConstructors[name] && len(node.Args) >= 1 {
+			switch fn := node.Fun.(type) {
+			case *ast.Ident:
+				// Dot-imported log/slog or ky-primitives/logging functions.
+				if obj, ok := info.Uses[fn]; ok && obj != nil {
+					if fObj, ok := obj.(*types.Func); ok && fObj.Pkg() != nil {
+						switch fObj.Pkg().Path() {
+						case loggingImportPath:
+							if declareConstructors[fObj.Name()] && len(node.Args) >= 1 {
+								checkKey(node.Args[0])
+							}
+						case slogImportPath:
+							handleSlogFunc(fObj.Name(), node.Args)
+						}
+					}
+					return true
+				}
+				// Type info unavailable for identifier: only fall back when dot-imported.
+				if imports.loggingDot && declareConstructors[fn.Name] && len(node.Args) >= 1 {
 					checkKey(node.Args[0])
-					if name == "Group" {
-						scanKVArgs(node.Args, 1)
-					}
-					return true
-				}
-				if start, ok := slogKVFuncs[name]; ok && len(node.Args) > start {
-					scanKVArgs(node.Args, start)
-					return true
+				} else if imports.slogDot {
+					handleSlogFunc(fn.Name, node.Args)
 				}
 				return true
-			}
 
-			// 3. *log/slog.Logger / log/slog.Logger methods (resolved by type regardless of receiver name)
-			if recvType := receiverType(sel, info); recvType != nil {
-				if isNamedType(recvType, slogImportPath, "Logger") {
-					if name == "WithGroup" && len(node.Args) >= 1 {
-						checkKey(node.Args[0])
-						return true
-					}
-					if start, ok := slogKVFuncs[name]; ok && len(node.Args) > start {
-						scanKVArgs(node.Args, start)
-						return true
-					}
+			case *ast.SelectorExpr:
+				name := fn.Sel.Name
+
+				// 1. ky-primitives/logging.Declare*(key)
+				if declareConstructors[name] && len(node.Args) >= 1 && isLoggingCall(fn, info, imports.loggingAliases) {
+					checkKey(node.Args[0])
 					return true
 				}
 
-				// 4. *log/slog.Record / log/slog.Record methods (Record.Add)
-				if isNamedType(recvType, slogImportPath, "Record") {
-					if name == "Add" && len(node.Args) > 0 {
-						scanKVArgs(node.Args, 0)
-					}
+				// 2. log/slog package functions (including aliased imports)
+				if isSlogPkgCall(fn, info, imports.slogAliases) {
+					handleSlogFunc(name, node.Args)
 					return true
 				}
 
-				// 5. Custom product logger wrapper types (e.g., *internal/logging.Logger)
-				if isCustomLoggerWrapper(recvType) {
-					if start, ok := wrapperKVFuncs[name]; ok && len(node.Args) > start {
-						scanKVArgs(node.Args, start)
+				// 3. *log/slog.Logger, *log/slog.Record, and custom logger wrappers (including embedded fields).
+				// Check stdlib slog types across all candidate receivers before wrapper-name heuristics
+				// so a wrapper embedding *slog.Logger still resolves With/WithGroup/Log.
+				recvs := candidateReceiverTypes(fn, info)
+				for _, recvType := range recvs {
+					if isNamedType(recvType, slogImportPath, "Logger") {
+						if name == "WithGroup" && len(node.Args) >= 1 {
+							checkKey(node.Args[0])
+							return true
+						}
+						if start, ok := slogKVFuncs[name]; ok && len(node.Args) > start {
+							scanKVArgs(node.Args, start)
+							return true
+						}
+						return true
 					}
-					return true
+					if isNamedType(recvType, slogImportPath, "Record") {
+						if name == "Add" && len(node.Args) > 0 {
+							scanKVArgs(node.Args, 0)
+						}
+						return true
+					}
+				}
+				for _, recvType := range recvs {
+					if isCustomLoggerWrapper(recvType) {
+						if start, ok := wrapperKVFuncs[name]; ok && len(node.Args) > start {
+							scanKVArgs(node.Args, start)
+						}
+						return true
+					}
 				}
 			}
 		}
 		return true
 	})
 
-	return out
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return out, nil
+}
+
+// unresolvedKeyError reports an error when a key expression in a logging call cannot be
+// resolved because it depends directly or transitively on an import that failed to load.
+func unresolvedKeyError(fset *token.FileSet, expr ast.Expr, info *types.Info, imports fileImports, failedImports map[string]error) error {
+	if len(failedImports) == 0 {
+		return nil
+	}
+	var err error
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if err != nil {
+			return false
+		}
+		switch node := n.(type) {
+		case *ast.SelectorExpr:
+			if id, ok := node.X.(*ast.Ident); ok {
+				if _, resolved := info.Uses[id]; !resolved {
+					if impPath, ok := imports.byLocalName[id.Name]; ok {
+						if impErr, failed := failedImports[impPath]; failed {
+							err = fmt.Errorf("%s: cannot resolve log key %s.%s (import %q failed: %v)", fset.Position(node.Pos()), id.Name, node.Sel.Name, impPath, impErr)
+							return false
+						}
+					}
+				}
+			}
+		case *ast.Ident:
+			if _, resolved := info.Uses[node]; !resolved {
+				for _, dotPath := range imports.dotPaths {
+					if impErr, failed := failedImports[dotPath]; failed {
+						err = fmt.Errorf("%s: cannot resolve log key %s (dot import %q failed: %v)", fset.Position(node.Pos()), node.Name, dotPath, impErr)
+						return false
+					}
+				}
+			}
+		}
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	if t := info.TypeOf(expr); t == nil || t == types.Typ[types.Invalid] {
+		return fmt.Errorf("%s: cannot resolve log key type with unresolved imports", fset.Position(expr.Pos()))
+	}
+	return nil
 }
 
 func evalTypedString(expr ast.Expr, info *types.Info) (string, bool) {
@@ -523,15 +1019,14 @@ func evalTypedString(expr ast.Expr, info *types.Info) (string, bool) {
 	return "", false
 }
 
-func isStringArg(expr ast.Expr, info *types.Info) bool {
+func isPlainStringArg(expr ast.Expr, info *types.Info) bool {
 	if tv, ok := info.Types[expr]; ok {
-		if tv.Value != nil && tv.Value.Kind() == constant.String {
-			return true
-		}
 		if tv.Type != nil {
-			if basic, ok := tv.Type.Underlying().(*types.Basic); ok && (basic.Info()&types.IsString != 0) {
+			if basic, ok := types.Unalias(tv.Type).(*types.Basic); ok && (basic.Info()&types.IsString != 0) {
 				return true
 			}
+		} else if tv.Value != nil && tv.Value.Kind() == constant.String {
+			return true
 		}
 	}
 	if lit, ok := expr.(*ast.BasicLit); ok && lit.Kind == token.STRING {
@@ -540,28 +1035,82 @@ func isStringArg(expr ast.Expr, info *types.Info) bool {
 	return false
 }
 
-func isSlogAttrArg(expr ast.Expr, info *types.Info, slogAliases map[string]bool) bool {
+func isNamedStringArg(expr ast.Expr, info *types.Info) bool {
+	if tv, ok := info.Types[expr]; ok && tv.Type != nil {
+		if _, isBasic := types.Unalias(tv.Type).(*types.Basic); !isBasic {
+			if basic, ok := tv.Type.Underlying().(*types.Basic); ok && (basic.Info()&types.IsString != 0) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isDefinitelyNonStringNonAttr(expr ast.Expr, info *types.Info) bool {
+	t := info.TypeOf(expr)
+	if t == nil {
+		return false
+	}
+	if isSlogAttrType(t) {
+		return false
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		if u.Kind() == types.Invalid {
+			return false
+		}
+		if u.Info()&types.IsString != 0 {
+			return false
+		}
+		return true
+	case *types.Interface, *types.TypeParam:
+		return false
+	default:
+		return true
+	}
+}
+
+func isSlogAttrArg(expr ast.Expr, info *types.Info, imports fileImports) bool {
 	if t := info.TypeOf(expr); isSlogAttrType(t) {
 		return true
 	}
 	switch e := expr.(type) {
 	case *ast.CallExpr:
-		if sel, ok := e.Fun.(*ast.SelectorExpr); ok {
-			return slogAttrConstructors[sel.Sel.Name] && isSlogPkgCall(sel, info, slogAliases)
+		switch fn := e.Fun.(type) {
+		case *ast.SelectorExpr:
+			return slogAttrConstructors[fn.Sel.Name] && isSlogPkgCall(fn, info, imports.slogAliases)
+		case *ast.Ident:
+			if obj, ok := info.Uses[fn]; ok && obj != nil {
+				fObj, ok := obj.(*types.Func)
+				return ok && fObj.Pkg() != nil && fObj.Pkg().Path() == slogImportPath && slogAttrConstructors[fObj.Name()]
+			}
+			return imports.slogDot && slogAttrConstructors[fn.Name]
 		}
 	case *ast.CompositeLit:
-		return isSlogAttrCompositeAST(e, slogAliases)
+		return isSlogAttrCompositeAST(e, info, imports)
 	}
 	return false
 }
 
-func isSlogAttrCompositeAST(lit *ast.CompositeLit, slogAliases map[string]bool) bool {
-	sel, ok := lit.Type.(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "Attr" {
-		return false
+func isSlogAttrCompositeAST(lit *ast.CompositeLit, info *types.Info, imports fileImports) bool {
+	switch t := lit.Type.(type) {
+	case *ast.SelectorExpr:
+		if t.Sel.Name != "Attr" {
+			return false
+		}
+		id, ok := t.X.(*ast.Ident)
+		return ok && isPkgIdent(id, info, slogImportPath, imports.slogAliases)
+	case *ast.Ident:
+		if t.Name != "Attr" {
+			return false
+		}
+		if obj, ok := info.Uses[t]; ok && obj != nil {
+			tn, ok := obj.(*types.TypeName)
+			return ok && tn.Pkg() != nil && tn.Pkg().Path() == slogImportPath
+		}
+		return imports.slogDot
 	}
-	id, ok := sel.X.(*ast.Ident)
-	return ok && slogAliases[id.Name]
+	return false
 }
 
 func isSlogAttrType(t types.Type) bool {
@@ -583,31 +1132,41 @@ func isNamedType(t types.Type, pkgPath, typeName string) bool {
 	return obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == pkgPath && obj.Name() == typeName
 }
 
-func receiverType(sel *ast.SelectorExpr, info *types.Info) types.Type {
+func candidateReceiverTypes(sel *ast.SelectorExpr, info *types.Info) []types.Type {
+	var out []types.Type
 	if s, ok := info.Selections[sel]; ok && s != nil {
-		return s.Recv()
+		if recv := s.Recv(); recv != nil {
+			out = append(out, recv)
+		}
+		if fn, ok := s.Obj().(*types.Func); ok {
+			if sig, ok := fn.Type().(*types.Signature); ok && sig.Recv() != nil {
+				out = append(out, sig.Recv().Type())
+			}
+		}
+		return out
 	}
-	return info.TypeOf(sel.X)
+	if t := info.TypeOf(sel.X); t != nil {
+		out = append(out, t)
+	}
+	return out
+}
+
+func isPkgIdent(id *ast.Ident, info *types.Info, targetPath string, aliases map[string]bool) bool {
+	if obj, ok := info.Uses[id]; ok && obj != nil {
+		pkgName, ok := obj.(*types.PkgName)
+		return ok && pkgName.Imported() != nil && pkgName.Imported().Path() == targetPath
+	}
+	return aliases[id.Name]
 }
 
 func isSlogPkgCall(sel *ast.SelectorExpr, info *types.Info, slogAliases map[string]bool) bool {
-	if id, ok := sel.X.(*ast.Ident); ok {
-		if pkgName, ok := info.Uses[id].(*types.PkgName); ok {
-			return pkgName.Imported().Path() == slogImportPath
-		}
-		return slogAliases[id.Name]
-	}
-	return false
+	id, ok := sel.X.(*ast.Ident)
+	return ok && isPkgIdent(id, info, slogImportPath, slogAliases)
 }
 
 func isLoggingCall(sel *ast.SelectorExpr, info *types.Info, loggingAliases map[string]bool) bool {
-	if id, ok := sel.X.(*ast.Ident); ok {
-		if pkgName, ok := info.Uses[id].(*types.PkgName); ok {
-			return pkgName.Imported().Path() == loggingImportPath
-		}
-		return loggingAliases[id.Name]
-	}
-	return false
+	id, ok := sel.X.(*ast.Ident)
+	return ok && isPkgIdent(id, info, loggingImportPath, loggingAliases)
 }
 
 func isCustomLoggerWrapper(t types.Type) bool {
