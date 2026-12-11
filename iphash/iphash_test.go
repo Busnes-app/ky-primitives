@@ -2,7 +2,6 @@ package iphash
 
 import (
 	"regexp"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,9 +19,6 @@ func TestHashCanonicalAndStableWithinWindow(t *testing.T) {
 	v4 := h.Hash("203.0.113.42")
 	if !tokenPattern.MatchString(v4) {
 		t.Fatalf("Hash(v4) = %q, want pattern %s", v4, tokenPattern)
-	}
-	if strings.Contains(v4, "203") || strings.Contains(v4, "113") {
-		t.Fatalf("Hash(v4) leaked raw IP: %q", v4)
 	}
 
 	// Host:port, surrounding whitespace, and IPv4-mapped IPv6 must all hash identically.

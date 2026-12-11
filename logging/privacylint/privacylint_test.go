@@ -6,31 +6,113 @@ import (
 	"testing"
 )
 
-func TestScanDirCatchesForbiddenKeys(t *testing.T) {
+func TestScanDirCatchesPolicyForbiddenKeys(t *testing.T) {
 	dir := t.TempDir()
 	src := `package sample
 
 import (
-	"context"
 	"log/slog"
 
 	"github.com/Busnes-app/ky-primitives/logging"
 )
 
-var badField = logging.DeclareString("username")
+var (
+	f1 = logging.DeclareString("session_token")
+	f2 = logging.DeclareString("password_hash")
+	f3 = logging.DeclareString("recovery_code")
+	f4 = logging.DeclareString("capsule_key")
+	f5 = logging.DeclareString("qname")
+	f6 = logging.DeclareString("refresh_token")
+	f7 = logging.DeclareString("client_secret")
+	ok = logging.DeclareString("ip_hash")
+)
 
-type srv struct{ logger *slog.Logger }
-
-func (s *srv) handle(ctx context.Context, ip, email, ua, pw string) {
-	slog.Info("bad", "remote_ip", ip, "user_id", "u_1")
-	s.logger.Error("bad2", "email", email)
-	slog.Default().WarnContext(ctx, "bad3", slog.String("user_agent", ua))
-	s.logger.With("component", "auth").Debug("bad4", "password", pw)
-	// Safe keys must pass cleanly.
-	slog.Info("ok", "user_id", "u_1", "ip_hash", "iph_0123456789abcdef", "status", 200)
+func emit() {
+	slog.Info("ok", "user_id", "u_1", "ip_hash", "iph_0123456789abcdef", "reason_code", "timeout", "share_index", 1)
 }
 `
-	if err := os.WriteFile(filepath.Join(dir, "sample.go"), []byte(src), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "policy.go"), []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := ScanDir(dir, Options{})
+	if err != nil {
+		t.Fatalf("ScanDir: %v", err)
+	}
+
+	want := map[string]bool{
+		"session_token": true,
+		"password_hash": true,
+		"recovery_code": true,
+		"capsule_key":   true,
+		"qname":         true,
+		"refresh_token": true,
+		"client_secret": true,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d violations %v, want %d", len(got), got, len(want))
+	}
+	for _, v := range got {
+		if !want[v.Key] {
+			t.Errorf("unexpected violation: %s", v)
+		}
+		delete(want, v.Key)
+	}
+	for missing := range want {
+		t.Errorf("missed policy-forbidden key %q", missing)
+	}
+}
+
+func TestScanDirCatchesAllSlogForms(t *testing.T) {
+	dir := t.TempDir()
+	// Cross-file package constant.
+	constSrc := `package sample
+
+const pkgSecretKey = "session_token"
+const prefixUser = "user_"
+`
+	mainSrc := `package sample
+
+import (
+	"context"
+	mylog "log/slog"
+
+	kylog "github.com/Busnes-app/ky-primitives/logging"
+)
+
+var declaredBad = kylog.DeclareString("capsule_key")
+
+type srv struct{ logger *mylog.Logger }
+
+func (s *srv) handle(ctx context.Context, ip, email, ua, pw string) {
+	const localKey = "recovery_code"
+
+	// Standard level methods with literal, constant, and concatenated keys.
+	mylog.Info("a", "remote_ip", ip, "user_id", "u_1")
+	s.logger.Error("b", localKey, pw)
+	s.logger.Warn("c", prefixUser+"email", email)
+
+	// Logger.With, Logger.Log, Logger.LogAttrs, slog.Group nested keys, and slog.Attr literals.
+	child := s.logger.With(pkgSecretKey, "tok")
+	child.Log(ctx, mylog.LevelWarn, "d", "user_agent", ua)
+	child.LogAttrs(ctx, mylog.LevelError, "e",
+		mylog.String("password_hash", pw),
+		mylog.Attr{Key: "qname", Value: mylog.StringValue("secret.example")},
+		mylog.Attr{"username", mylog.StringValue("alice")},
+		mylog.Group("meta", "client_ip", ip),
+	)
+
+	// Safe keys must pass cleanly.
+	mylog.Info("ok", "user_id", "u_1", "ip_hash", "iph_0123456789abcdef", "status", 200)
+	child.LogAttrs(ctx, mylog.LevelInfo, "ok2",
+		mylog.Attr{Key: "actor_id", Value: mylog.StringValue("u_1")},
+	)
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "consts.go"), []byte(constSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sample.go"), []byte(mainSrc), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// Test files must be skipped.
@@ -48,11 +130,16 @@ func f() { slog.Info("test", "email", "a@b.c") }
 	}
 
 	want := map[string]bool{
-		"username":   true,
-		"remote_ip":  true,
-		"email":      true,
-		"user_agent": true,
-		"password":   true,
+		"capsule_key":   true,
+		"remote_ip":     true,
+		"recovery_code": true,
+		"user_email":    true,
+		"session_token": true,
+		"user_agent":    true,
+		"password_hash": true,
+		"qname":         true,
+		"username":      true,
+		"client_ip":     true,
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d violations %v, want %d", len(got), got, len(want))
