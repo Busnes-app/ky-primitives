@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/build"
+	"go/build/constraint"
 	"go/constant"
 	"go/importer"
 	"go/parser"
@@ -20,6 +21,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -222,6 +224,19 @@ var declareConstructors = map[string]bool{
 	"DeclareDuration": true,
 }
 
+var knownGOOS = map[string]bool{
+	"aix": true, "android": true, "darwin": true, "dragonfly": true, "freebsd": true,
+	"hurd": true, "illumos": true, "ios": true, "js": true, "linux": true,
+	"netbsd": true, "openbsd": true, "plan9": true, "solaris": true, "wasip1": true,
+	"windows": true,
+}
+
+var knownGOARCH = map[string]bool{
+	"386": true, "amd64": true, "arm": true, "arm64": true, "loong64": true,
+	"mips": true, "mips64": true, "mips64le": true, "mipsle": true, "ppc64": true,
+	"ppc64le": true, "riscv64": true, "s390x": true, "wasm": true,
+}
+
 type ruleSet struct {
 	exact map[string]string
 	allow map[string]bool
@@ -315,8 +330,51 @@ func AssertNoPIIFields(t testing.TB, root string, opts Options) {
 	}
 }
 
-// ScanDir walks non-test Go files under root, type-checks each package with go/types
-// using a module-aware source importer, and returns every forbidden log field usage.
+type globalViolationKey struct {
+	file   string
+	offset int
+	key    string
+}
+
+// funcKey identifies a function or method across package boundaries so variadic
+// logging-forwarding wrappers can be traced across local packages.
+type funcKey struct {
+	pkgPath  string
+	recvName string
+	name     string
+}
+
+func funcKeyOf(fn *types.Func) funcKey {
+	if fn == nil {
+		return funcKey{}
+	}
+	pkgPath := ""
+	if fn.Pkg() != nil {
+		pkgPath = fn.Pkg().Path()
+	}
+	recvName := ""
+	if sig, ok := fn.Type().(*types.Signature); ok && sig.Recv() != nil {
+		recvName = baseTypeName(sig.Recv().Type())
+	}
+	return funcKey{pkgPath: pkgPath, recvName: recvName, name: fn.Name()}
+}
+
+func baseTypeName(t types.Type) string {
+	if t == nil {
+		return ""
+	}
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = ptr.Elem()
+	}
+	if named, ok := types.Unalias(t).(*types.Named); ok && named.Obj() != nil {
+		return named.Obj().Name()
+	}
+	return ""
+}
+
+// ScanDir walks non-test Go files under root, type-checks each package across all
+// relevant build contexts with go/types using a module-aware source importer, and
+// returns every forbidden log field usage.
 func ScanDir(root string, opts Options) ([]Violation, error) {
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
@@ -364,7 +422,7 @@ func ScanDir(root string, opts Options) ([]Violation, error) {
 		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
-		file, err := parser.ParseFile(fset, path, nil, 0)
+		file, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
 		if err != nil {
 			return fmt.Errorf("parse %s: %w", path, err)
 		}
@@ -383,14 +441,27 @@ func ScanDir(root string, opts Options) ([]Violation, error) {
 		return nil, err
 	}
 
-	imp := newLocalImporter(fset, modRoot, modPath, dirByRel)
-
+	// Shared cross-package table of variadic logging forwarders (pkgPath+recv+name -> variadic start index).
+	globalForwarders := make(map[funcKey]int)
 	var violations []Violation
+	seenViolations := make(map[globalViolationKey]bool)
+
 	for _, k := range pkgOrder {
 		files := byPkg[k]
-		active, excluded := partitionBuildFiles(k.dir, files, fset)
+		batches := buildPackageBatches(k.dir, files, fset)
+		pkgPath := k.pkg
+		if modPath != "" {
+			if rel, relErr := filepath.Rel(modRoot, k.dir); relErr == nil && !strings.HasPrefix(rel, "..") {
+				if rel == "." {
+					pkgPath = modPath
+				} else {
+					pkgPath = modPath + "/" + filepath.ToSlash(rel)
+				}
+			}
+		}
 
-		checkBatch := func(batch []*ast.File) error {
+		for _, batch := range batches {
+			imp := newLocalImporter(fset, modRoot, modPath, dirByRel, batch.ctx, globalForwarders)
 			info := &types.Info{
 				Types:      make(map[ast.Expr]types.TypeAndValue),
 				Defs:       make(map[*ast.Ident]types.Object),
@@ -402,53 +473,281 @@ func ScanDir(root string, opts Options) ([]Violation, error) {
 				Error:                    func(error) {}, // third-party modules may be absent from gc archives
 				DisableUnusedImportCheck: true,
 			}
-			_, _ = conf.Check(k.pkg, fset, batch, info)
+			_, _ = conf.Check(pkgPath, fset, batch.files, info)
 			if err := imp.firstLocalError(); err != nil {
-				return err
+				return nil, err
 			}
-			for _, file := range batch {
-				found, scanErr := scanFile(fset, file, info, rules, imp.failedImports)
-				if scanErr != nil {
-					return scanErr
-				}
-				violations = append(violations, found...)
-			}
-			return nil
-		}
 
-		if len(active) > 0 {
-			if err := checkBatch(active); err != nil {
-				return nil, err
-			}
-			for _, f := range excluded {
-				if err := checkBatch([]*ast.File{f}); err != nil {
-					return nil, err
+			slicesMap := collectSliceVars(batch.files, info)
+			batchForwarders, tracedParams := collectForwarders(batch.files, info, slicesMap, globalForwarders)
+			maps.Copy(globalForwarders, batchForwarders)
+
+			for _, file := range batch.files {
+				found, scanErr := scanFile(fset, file, info, rules, imp.failedImports, slicesMap, globalForwarders, tracedParams)
+				if scanErr != nil {
+					return nil, scanErr
 				}
-			}
-		} else {
-			if err := checkBatch(files); err != nil {
-				return nil, err
+				for _, v := range found {
+					gk := globalViolationKey{file: v.Position.Filename, offset: v.Position.Offset, key: v.Key}
+					if !seenViolations[gk] {
+						seenViolations[gk] = true
+						violations = append(violations, v)
+					}
+				}
 			}
 		}
 	}
 	return violations, nil
 }
 
-// partitionBuildFiles splits a package's parsed files into those matching build.Default
-// and those excluded by build tags (e.g. non-host OS or newer Go version files), so
-// cross-platform packages type-check cleanly without redeclaration collisions while
-// still scanning every source file.
-func partitionBuildFiles(dir string, files []*ast.File, fset *token.FileSet) (active, excluded []*ast.File) {
-	for _, f := range files {
-		name := filepath.Base(fset.Position(f.Pos()).Filename)
-		match, err := build.Default.MatchFile(dir, name)
-		if err == nil && match {
-			active = append(active, f)
-		} else {
-			excluded = append(excluded, f)
+type buildBatch struct {
+	ctx   build.Context
+	files []*ast.File
+}
+
+// buildPackageBatches groups a package directory's files into complete per-build-context
+// file sets so files sharing non-host build constraints (e.g. //go:build windows or
+// //go:build customtag) type-check together with the package's shared untagged files.
+func buildPackageBatches(dir string, files []*ast.File, fset *token.FileSet) []buildBatch {
+	if len(files) == 0 {
+		return nil
+	}
+	var batches []buildBatch
+	covered := make(map[*ast.File]bool, len(files))
+
+	matchWith := func(ctx build.Context) []*ast.File {
+		var matched []*ast.File
+		for _, f := range files {
+			name := filepath.Base(fset.Position(f.Pos()).Filename)
+			if ok, err := ctx.MatchFile(dir, name); err == nil && ok {
+				matched = append(matched, f)
+			}
+		}
+		return matched
+	}
+
+	// 1. Host build context first.
+	hostCtx := build.Default
+	if matched := matchWith(hostCtx); len(matched) > 0 {
+		batches = append(batches, buildBatch{ctx: hostCtx, files: matched})
+		for _, f := range matched {
+			covered[f] = true
 		}
 	}
-	return active, excluded
+
+	// 2. For any remaining build-constrained files, synthesize a matching build.Context
+	// and type-check the complete file set matching that context.
+	var untagged []*ast.File
+	fileConstraint := make(map[*ast.File]constraint.Expr, len(files))
+	for _, f := range files {
+		expr := extractFileConstraint(f)
+		fileConstraint[f] = expr
+		name := filepath.Base(fset.Position(f.Pos()).Filename)
+		if expr == nil && !hasOSArchFilenameSuffix(name) {
+			untagged = append(untagged, f)
+		}
+	}
+
+	for _, f := range files {
+		if covered[f] {
+			continue
+		}
+		name := filepath.Base(fset.Position(f.Pos()).Filename)
+		ctx := synthesizeBuildContext(fileConstraint[f], name)
+		matched := matchWith(ctx)
+		if slices.Contains(matched, f) {
+			batches = append(batches, buildBatch{ctx: ctx, files: matched})
+			for _, m := range matched {
+				covered[m] = true
+			}
+			continue
+		}
+		// Fallback for non-standard/contradictory constraints (e.g. //go:build ignore):
+		// group all uncovered files sharing the same constraint with the untagged files.
+		sig := ""
+		if fileConstraint[f] != nil {
+			sig = fileConstraint[f].String()
+		}
+		group := slices.Clone(untagged)
+		for _, other := range files {
+			if covered[other] {
+				continue
+			}
+			osig := ""
+			if fileConstraint[other] != nil {
+				osig = fileConstraint[other].String()
+			}
+			if osig == sig {
+				group = append(group, other)
+				covered[other] = true
+			}
+		}
+		batches = append(batches, buildBatch{ctx: ctx, files: group})
+	}
+	return batches
+}
+
+func extractFileConstraint(file *ast.File) constraint.Expr {
+	for _, cg := range file.Comments {
+		if cg.Pos() >= file.Package {
+			break
+		}
+		for _, c := range cg.List {
+			if constraint.IsGoBuild(c.Text) {
+				if expr, err := constraint.Parse(c.Text); err == nil {
+					return expr
+				}
+			}
+		}
+	}
+	for _, cg := range file.Comments {
+		if cg.Pos() >= file.Package {
+			break
+		}
+		for _, c := range cg.List {
+			if constraint.IsPlusBuild(c.Text) {
+				if expr, err := constraint.Parse(c.Text); err == nil {
+					return expr
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func hasOSArchFilenameSuffix(name string) bool {
+	base := strings.TrimSuffix(name, ".go")
+	parts := strings.Split(base, "_")
+	if len(parts) < 2 {
+		return false
+	}
+	last := parts[len(parts)-1]
+	if knownGOOS[last] || knownGOARCH[last] {
+		return true
+	}
+	return false
+}
+
+func synthesizeBuildContext(expr constraint.Expr, filename string) build.Context {
+	ctx := build.Default
+	ctx.BuildTags = slices.Clone(ctx.BuildTags)
+	ctx.ReleaseTags = slices.Clone(ctx.ReleaseTags)
+
+	applyFilenameSuffixes(&ctx, filename)
+	if expr == nil {
+		return ctx
+	}
+
+	var apply func(e constraint.Expr, negated bool)
+	apply = func(e constraint.Expr, negated bool) {
+		switch x := e.(type) {
+		case *constraint.AndExpr:
+			apply(x.X, negated)
+			apply(x.Y, negated)
+		case *constraint.OrExpr:
+			// Satisfying either branch satisfies the OrExpr when not negated.
+			if !negated {
+				apply(x.X, false)
+			} else {
+				apply(x.X, true)
+				apply(x.Y, true)
+			}
+		case *constraint.NotExpr:
+			apply(x.X, !negated)
+		case *constraint.TagExpr:
+			tag := x.Tag
+			if !negated {
+				switch {
+				case knownGOOS[tag]:
+					ctx.GOOS = tag
+					if tag == "js" {
+						ctx.GOARCH = "wasm"
+					}
+				case knownGOARCH[tag]:
+					ctx.GOARCH = tag
+				case tag == "unix":
+					if ctx.GOOS == "windows" || ctx.GOOS == "js" || ctx.GOOS == "plan9" {
+						ctx.GOOS = "linux"
+						ctx.GOARCH = "amd64"
+					}
+				case strings.HasPrefix(tag, "go1."):
+					ensureReleaseTag(&ctx, tag)
+				default:
+					if !slices.Contains(ctx.BuildTags, tag) {
+						ctx.BuildTags = append(ctx.BuildTags, tag)
+					}
+				}
+			} else {
+				switch {
+				case tag == "unix":
+					ctx.GOOS = "windows"
+					ctx.GOARCH = "amd64"
+				case tag == "linux" && ctx.GOOS == "linux":
+					ctx.GOOS = "darwin"
+					ctx.GOARCH = "arm64"
+				case tag == "windows" && ctx.GOOS == "windows":
+					ctx.GOOS = "linux"
+					ctx.GOARCH = "amd64"
+				case tag == "darwin" && ctx.GOOS == "darwin":
+					ctx.GOOS = "linux"
+					ctx.GOARCH = "amd64"
+				case tag == "js" && ctx.GOOS == "js":
+					ctx.GOOS = "linux"
+					ctx.GOARCH = "amd64"
+				case strings.HasPrefix(tag, "go1."):
+					trimReleaseTag(&ctx, tag)
+				}
+			}
+		}
+	}
+	apply(expr, false)
+	return ctx
+}
+
+func applyFilenameSuffixes(ctx *build.Context, filename string) {
+	base := strings.TrimSuffix(filename, ".go")
+	parts := strings.Split(base, "_")
+	if len(parts) >= 3 && knownGOOS[parts[len(parts)-2]] && knownGOARCH[parts[len(parts)-1]] {
+		ctx.GOOS = parts[len(parts)-2]
+		ctx.GOARCH = parts[len(parts)-1]
+		return
+	}
+	if len(parts) >= 2 {
+		last := parts[len(parts)-1]
+		if knownGOOS[last] {
+			ctx.GOOS = last
+		} else if knownGOARCH[last] {
+			ctx.GOARCH = last
+		}
+	}
+}
+
+func ensureReleaseTag(ctx *build.Context, tag string) {
+	minor, err := strconv.Atoi(strings.TrimPrefix(tag, "go1."))
+	if err != nil || minor < 1 || minor > 99 {
+		return
+	}
+	for i := 1; i <= minor; i++ {
+		rt := fmt.Sprintf("go1.%d", i)
+		if !slices.Contains(ctx.ReleaseTags, rt) {
+			ctx.ReleaseTags = append(ctx.ReleaseTags, rt)
+		}
+	}
+}
+
+func trimReleaseTag(ctx *build.Context, tag string) {
+	minor, err := strconv.Atoi(strings.TrimPrefix(tag, "go1."))
+	if err != nil || minor < 1 {
+		return
+	}
+	var kept []string
+	for _, rt := range ctx.ReleaseTags {
+		if m, err := strconv.Atoi(strings.TrimPrefix(rt, "go1.")); err == nil && m >= minor {
+			continue
+		}
+		kept = append(kept, rt)
+	}
+	ctx.ReleaseTags = kept
 }
 
 // findModule walks upward from dir looking for go.mod and returns the module root
@@ -507,28 +806,32 @@ func parseModulePath(f *os.File) (string, error) {
 }
 
 // localImporter resolves stdlib packages via importer.Default(), module-local packages
-// directly from Go source under modRoot, and provides a synthetic fallback package for
-// ky-primitives/logging so downstream repos resolve Declare* calls even without compiled
-// module archives.
+// directly from Go source under modRoot using the active build.Context, and provides a
+// synthetic fallback package for ky-primitives/logging so downstream repos resolve
+// Declare* calls even without compiled module archives.
 type localImporter struct {
 	fset          *token.FileSet
 	std           types.Importer
 	modRoot       string
 	modPath       string
 	dirByRel      map[string]string
+	buildCtx      build.Context
+	forwarders    map[funcKey]int
 	loaded        map[string]*types.Package
 	inProgress    map[string]bool
 	localErrs     map[string]error
 	failedImports map[string]error
 }
 
-func newLocalImporter(fset *token.FileSet, modRoot, modPath string, dirByRel map[string]string) *localImporter {
+func newLocalImporter(fset *token.FileSet, modRoot, modPath string, dirByRel map[string]string, buildCtx build.Context, forwarders map[funcKey]int) *localImporter {
 	return &localImporter{
 		fset:          fset,
 		std:           importer.Default(),
 		modRoot:       modRoot,
 		modPath:       modPath,
 		dirByRel:      dirByRel,
+		buildCtx:      buildCtx,
+		forwarders:    forwarders,
 		loaded:        make(map[string]*types.Package),
 		inProgress:    make(map[string]bool),
 		localErrs:     make(map[string]error),
@@ -654,7 +957,7 @@ func (li *localImporter) loadFromDir(importPath, dir string) (*types.Package, er
 			continue
 		}
 		allFiles = append(allFiles, file)
-		if match, matchErr := build.Default.MatchFile(dir, name); matchErr == nil && match {
+		if match, matchErr := li.buildCtx.MatchFile(dir, name); matchErr == nil && match {
 			activeFiles = append(activeFiles, file)
 		}
 	}
@@ -669,14 +972,25 @@ func (li *localImporter) loadFromDir(importPath, dir string) (*types.Package, er
 	li.inProgress[importPath] = true
 	defer delete(li.inProgress, importPath)
 
+	info := &types.Info{
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Defs:       make(map[*ast.Ident]types.Object),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
+	}
 	conf := types.Config{
 		Importer:                 li,
 		Error:                    func(error) {},
 		DisableUnusedImportCheck: true,
 	}
-	pkg, _ := conf.Check(importPath, li.fset, files, nil)
+	pkg, _ := conf.Check(importPath, li.fset, files, info)
 	if pkg == nil {
 		return nil, fmt.Errorf("failed to type-check %s", dir)
+	}
+	if li.forwarders != nil {
+		slicesMap := collectSliceVars(files, info)
+		fwd, _ := collectForwarders(files, info, slicesMap, li.forwarders)
+		maps.Copy(li.forwarders, fwd)
 	}
 	li.loaded[importPath] = pkg
 	return pkg, nil
@@ -713,13 +1027,380 @@ func syntheticLoggingPackage() *types.Package {
 	return pkg
 }
 
+// sliceVarState tracks statically analyzable elements of a local []any variable
+// (composite literals and append calls) so expanded `args...` calls can be flattened.
+type sliceVarState struct {
+	elems        []ast.Expr
+	forwardParam *types.Var // non-nil when built by appending to/with a variadic forwarding param
+	known        bool
+	opaque       bool
+}
+
+func collectSliceVars(files []*ast.File, info *types.Info) map[*types.Var]*sliceVarState {
+	states := make(map[*types.Var]*sliceVarState)
+	get := func(v *types.Var) *sliceVarState {
+		st := states[v]
+		if st == nil {
+			st = &sliceVarState{}
+			states[v] = st
+		}
+		return st
+	}
+
+	isAnySlice := func(t types.Type) bool {
+		if t == nil {
+			return false
+		}
+		sl, ok := t.Underlying().(*types.Slice)
+		if !ok {
+			return false
+		}
+		iface, ok := sl.Elem().Underlying().(*types.Interface)
+		return ok && iface.NumMethods() == 0
+	}
+
+	var flattenExpr func(expr ast.Expr) (elems []ast.Expr, fwd *types.Var, ok bool)
+	flattenExpr = func(expr ast.Expr) ([]ast.Expr, *types.Var, bool) {
+		switch e := expr.(type) {
+		case *ast.CompositeLit:
+			return slices.Clone(e.Elts), nil, true
+		case *ast.Ident:
+			if e.Name == "nil" {
+				return nil, nil, true
+			}
+			if v, ok := info.Uses[e].(*types.Var); ok {
+				st := states[v]
+				if st != nil && st.known && !st.opaque {
+					return slices.Clone(st.elems), st.forwardParam, true
+				}
+				if isAnySlice(v.Type()) && st == nil {
+					// Could be a variadic parameter; let collectForwarders verify.
+					return nil, v, true
+				}
+			}
+			return nil, nil, false
+		case *ast.CallExpr:
+			if id, ok := e.Fun.(*ast.Ident); ok {
+				if _, isBuiltin := info.Uses[id].(*types.Builtin); isBuiltin {
+					switch id.Name {
+					case "make":
+						// Only treat zero-length slices make([]any, 0[, cap]) as statically empty.
+						if len(e.Args) >= 2 {
+							if tv, ok := info.Types[e.Args[1]]; ok && tv.Value != nil && tv.Value.Kind() == constant.Int {
+								if n, exact := constant.Int64Val(tv.Value); exact && n == 0 {
+									return nil, nil, true
+								}
+							}
+						}
+						return nil, nil, false
+					case "append":
+						if len(e.Args) < 1 {
+							return nil, nil, false
+						}
+						baseElems, baseFwd, ok := flattenExpr(e.Args[0])
+						if !ok {
+							return nil, nil, false
+						}
+						out := baseElems
+						fwd := baseFwd
+						rest := e.Args[1:]
+						if e.Ellipsis.IsValid() && len(rest) == 1 {
+							extra, extraFwd, ok := flattenExpr(rest[0])
+							if !ok {
+								return nil, nil, false
+							}
+							if fwd != nil && extraFwd != nil && fwd != extraFwd {
+								return nil, nil, false
+							}
+							if extraFwd != nil {
+								fwd = extraFwd
+							}
+							out = append(out, extra...)
+						} else {
+							out = append(out, rest...)
+						}
+						return out, fwd, true
+					}
+				}
+			}
+			// Type conversion like []any(nil)
+			if len(e.Args) == 1 {
+				if id, ok := e.Args[0].(*ast.Ident); ok && id.Name == "nil" {
+					return nil, nil, true
+				}
+			}
+			return nil, nil, false
+		default:
+			return nil, nil, false
+		}
+	}
+
+	for _, file := range files {
+		ast.Inspect(file, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.ValueSpec:
+				for i, name := range node.Names {
+					v, ok := info.Defs[name].(*types.Var)
+					if !ok || !isAnySlice(v.Type()) {
+						continue
+					}
+					st := get(v)
+					if i >= len(node.Values) {
+						st.known = true
+						continue
+					}
+					if elems, fwd, ok := flattenExpr(node.Values[i]); ok {
+						st.known = true
+						st.elems = elems
+						st.forwardParam = fwd
+					} else {
+						st.opaque = true
+					}
+				}
+
+			case *ast.AssignStmt:
+				for i, lhs := range node.Lhs {
+					// Index write (s[i] = ...) makes s opaque.
+					if idx, ok := lhs.(*ast.IndexExpr); ok {
+						if id, ok := idx.X.(*ast.Ident); ok {
+							if v, ok := info.Uses[id].(*types.Var); ok && isAnySlice(v.Type()) {
+								get(v).opaque = true
+							}
+						}
+						continue
+					}
+					id, ok := lhs.(*ast.Ident)
+					if !ok {
+						continue
+					}
+					var v *types.Var
+					if node.Tok == token.DEFINE {
+						v, _ = info.Defs[id].(*types.Var)
+					}
+					if v == nil {
+						v, _ = info.Uses[id].(*types.Var)
+					}
+					if v == nil || !isAnySlice(v.Type()) {
+						continue
+					}
+					st := get(v)
+					if i >= len(node.Rhs) {
+						st.opaque = true
+						continue
+					}
+					rhs := node.Rhs[i]
+					// Handle s = append(s, ...) cleanly even when s already has elems.
+					if elems, fwd, ok := flattenExpr(rhs); ok {
+						if node.Tok == token.DEFINE || !st.opaque {
+							st.known = true
+							st.elems = elems
+							st.forwardParam = fwd
+						}
+					} else {
+						st.opaque = true
+					}
+				}
+
+			case *ast.UnaryExpr:
+				if node.Op == token.AND {
+					if id, ok := node.X.(*ast.Ident); ok {
+						if v, ok := info.Uses[id].(*types.Var); ok && isAnySlice(v.Type()) {
+							get(v).opaque = true
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
+	return states
+}
+
+// collectForwarders finds variadic functions/methods in files that forward their
+// ...any parameter into a slog KV sink (directly or via another forwarding wrapper),
+// so every call site to those wrappers is scanned and the forwarded parameter is
+// recognized as traced rather than opaque.
+func collectForwarders(
+	files []*ast.File,
+	info *types.Info,
+	slicesMap map[*types.Var]*sliceVarState,
+	existing map[funcKey]int,
+) (map[funcKey]int, map[*types.Var]bool) {
+	forwarders := maps.Clone(existing)
+	if forwarders == nil {
+		forwarders = make(map[funcKey]int)
+	}
+	tracedParams := make(map[*types.Var]bool)
+
+	type candidate struct {
+		fnObj    *types.Func
+		key      funcKey
+		paramVar *types.Var
+		paramIdx int
+		body     *ast.BlockStmt
+		imports  fileImports
+	}
+	var cands []candidate
+	for _, file := range files {
+		imports := parseImports(file)
+		for _, decl := range file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Body == nil || fd.Name == nil {
+				continue
+			}
+			fnObj, ok := info.Defs[fd.Name].(*types.Func)
+			if !ok {
+				continue
+			}
+			sig, ok := fnObj.Type().(*types.Signature)
+			if !ok || !sig.Variadic() || sig.Params().Len() == 0 {
+				continue
+			}
+			lastIdx := sig.Params().Len() - 1
+			paramVar := sig.Params().At(lastIdx)
+			sl, ok := paramVar.Type().Underlying().(*types.Slice)
+			if !ok {
+				continue
+			}
+			iface, ok := sl.Elem().Underlying().(*types.Interface)
+			if !ok || iface.NumMethods() != 0 {
+				continue
+			}
+			cands = append(cands, candidate{
+				fnObj:    fnObj,
+				key:      funcKeyOf(fnObj),
+				paramVar: paramVar,
+				paramIdx: lastIdx,
+				body:     fd.Body,
+				imports:  imports,
+			})
+		}
+	}
+
+	exprForwardsParam := func(expr ast.Expr, paramVar *types.Var) bool {
+		if id, ok := expr.(*ast.Ident); ok {
+			if v, ok := info.Uses[id].(*types.Var); ok {
+				if v == paramVar {
+					return true
+				}
+				if st := slicesMap[v]; st != nil && st.known && !st.opaque && st.forwardParam == paramVar {
+					return true
+				}
+			}
+		}
+		if call, ok := expr.(*ast.CallExpr); ok {
+			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "append" && len(call.Args) >= 1 {
+				for _, a := range call.Args {
+					if aid, ok := a.(*ast.Ident); ok && info.Uses[aid] == paramVar {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+
+	changed := true
+	for changed {
+		changed = false
+		for _, c := range cands {
+			if _, already := forwarders[c.key]; already {
+				tracedParams[c.paramVar] = true
+				continue
+			}
+			forwards := false
+			ast.Inspect(c.body, func(n ast.Node) bool {
+				if forwards {
+					return false
+				}
+				call, ok := n.(*ast.CallExpr)
+				if !ok || !call.Ellipsis.IsValid() || len(call.Args) == 0 {
+					return true
+				}
+				last := call.Args[len(call.Args)-1]
+				if !exprForwardsParam(last, c.paramVar) {
+					return true
+				}
+				if isKVSinkCall(call, info, c.imports, forwarders) {
+					forwards = true
+					return false
+				}
+				return true
+			})
+			if forwards {
+				forwarders[c.key] = c.paramIdx
+				tracedParams[c.paramVar] = true
+				changed = true
+			}
+		}
+	}
+
+	return forwarders, tracedParams
+}
+
+func isKVSinkCall(call *ast.CallExpr, info *types.Info, imports fileImports, forwarders map[funcKey]int) bool {
+	switch fn := call.Fun.(type) {
+	case *ast.Ident:
+		if obj, ok := info.Uses[fn]; ok && obj != nil {
+			if fObj, ok := obj.(*types.Func); ok {
+				if fObj.Pkg() != nil && fObj.Pkg().Path() == slogImportPath {
+					if _, ok := slogKVFuncs[fObj.Name()]; ok || fObj.Name() == "Group" {
+						return true
+					}
+				}
+				if _, ok := forwarders[funcKeyOf(fObj)]; ok {
+					return true
+				}
+			}
+			return false
+		}
+		if imports.slogDot {
+			_, ok := slogKVFuncs[fn.Name]
+			return ok || fn.Name == "Group"
+		}
+	case *ast.SelectorExpr:
+		name := fn.Sel.Name
+		if isSlogPkgCall(fn, info, imports.slogAliases) {
+			_, ok := slogKVFuncs[name]
+			return ok || name == "Group"
+		}
+		if fObj, ok := info.Uses[fn.Sel].(*types.Func); ok {
+			if _, ok := forwarders[funcKeyOf(fObj)]; ok {
+				return true
+			}
+		}
+		if s, ok := info.Selections[fn]; ok && s != nil {
+			if fObj, ok := s.Obj().(*types.Func); ok {
+				if _, ok := forwarders[funcKeyOf(fObj)]; ok {
+					return true
+				}
+			}
+		}
+		for _, recvType := range candidateReceiverTypes(fn, info) {
+			if isNamedType(recvType, slogImportPath, "Logger") {
+				_, ok := slogKVFuncs[name]
+				return ok
+			}
+			if isNamedType(recvType, slogImportPath, "Record") && name == "Add" {
+				return true
+			}
+			if isCustomLoggerWrapper(recvType) {
+				_, ok := wrapperKVFuncs[name]
+				return ok
+			}
+		}
+	}
+	return false
+}
+
 type fileImports struct {
 	slogAliases    map[string]bool
 	loggingAliases map[string]bool
 	slogDot        bool
 	loggingDot     bool
-	byLocalName    map[string]string // local import alias (or default pkg base name) -> import path
+	byLocalName    map[string]string
 	dotPaths       []string
+	allPaths       []string
 }
 
 func parseImports(file *ast.File) fileImports {
@@ -733,6 +1414,7 @@ func parseImports(file *ast.File) fileImports {
 		if err != nil {
 			continue
 		}
+		fi.allPaths = append(fi.allPaths, path)
 		alias := ""
 		if imp.Name != nil {
 			alias = imp.Name.Name
@@ -773,7 +1455,16 @@ type violationKey struct {
 	key string
 }
 
-func scanFile(fset *token.FileSet, file *ast.File, info *types.Info, rules ruleSet, failedImports map[string]error) ([]Violation, error) {
+func scanFile(
+	fset *token.FileSet,
+	file *ast.File,
+	info *types.Info,
+	rules ruleSet,
+	failedImports map[string]error,
+	slicesMap map[*types.Var]*sliceVarState,
+	forwarders map[funcKey]int,
+	tracedParams map[*types.Var]bool,
+) ([]Violation, error) {
 	imports := parseImports(file)
 	var out []Violation
 	seen := make(map[violationKey]bool)
@@ -810,15 +1501,95 @@ func scanFile(fset *token.FileSet, file *ast.File, info *types.Info, rules ruleS
 		}
 	}
 
-	scanKVArgs := func(args []ast.Expr, start int) {
-		visited := make([]bool, len(args)+1)
+	expandEllipsisArgs := func(args []ast.Expr, hasEllipsis bool) ([]ast.Expr, error) {
+		if !hasEllipsis || len(args) == 0 {
+			return args, nil
+		}
+		prefix := args[:len(args)-1]
+		last := args[len(args)-1]
+
+		// Slices of slog.Attr cannot hide raw string keys; every Attr constructor/literal
+		// is already inspected by ast.Inspect.
+		if isSlogAttrSliceType(info.TypeOf(last)) {
+			return prefix, nil
+		}
+
+		var expandExpr func(e ast.Expr) ([]ast.Expr, bool)
+		expandExpr = func(e ast.Expr) ([]ast.Expr, bool) {
+			switch x := e.(type) {
+			case *ast.CompositeLit:
+				return slices.Clone(x.Elts), true
+			case *ast.Ident:
+				if x.Name == "nil" {
+					return nil, true
+				}
+				if v, ok := info.Uses[x].(*types.Var); ok {
+					if tracedParams[v] {
+						return nil, true
+					}
+					if st := slicesMap[v]; st != nil && st.known && !st.opaque {
+						if st.forwardParam == nil || tracedParams[st.forwardParam] {
+							return slices.Clone(st.elems), true
+						}
+					}
+				}
+				return nil, false
+			case *ast.CallExpr:
+				if id, ok := x.Fun.(*ast.Ident); ok && id.Name == "append" && len(x.Args) >= 1 {
+					if _, isBuiltin := info.Uses[id].(*types.Builtin); isBuiltin {
+						base, ok := expandExpr(x.Args[0])
+						if !ok {
+							return nil, false
+						}
+						rest := x.Args[1:]
+						if x.Ellipsis.IsValid() && len(rest) == 1 {
+							extra, ok := expandExpr(rest[0])
+							if !ok {
+								return nil, false
+							}
+							return append(base, extra...), true
+						}
+						return append(base, rest...), true
+					}
+				}
+				return nil, false
+			default:
+				return nil, false
+			}
+		}
+
+		expanded, ok := expandExpr(last)
+		if !ok {
+			return nil, fmt.Errorf("%s: cannot statically inspect expanded variadic logging argument", fset.Position(last.Pos()))
+		}
+		flat := make([]ast.Expr, 0, len(prefix)+len(expanded))
+		flat = append(flat, prefix...)
+		flat = append(flat, expanded...)
+		return flat, nil
+	}
+
+	scanKVArgs := func(args []ast.Expr, start int, hasEllipsis bool) {
+		flat, err := expandEllipsisArgs(args, hasEllipsis)
+		if err != nil {
+			recordErr(err)
+			// Still inspect any fixed arguments preceding the unresolved expanded slice.
+			if len(args) > 0 {
+				flat = args[:len(args)-1]
+			} else {
+				return
+			}
+		}
+		if len(flat) <= start {
+			return
+		}
+		visited := make([]bool, len(flat)+1)
 		var walk func(i int)
 		walk = func(i int) {
-			if i >= len(args) || visited[i] {
+			if i >= len(flat) || visited[i] {
 				return
 			}
 			visited[i] = true
-			arg := args[i]
+			arg := flat[i]
 			if isSlogAttrArg(arg, info, imports) {
 				walk(i + 1)
 				return
@@ -829,22 +1600,15 @@ func scanFile(fset *token.FileSet, file *ast.File, info *types.Info, rules ruleS
 				return
 			}
 			if isNamedStringArg(arg, info) {
-				// Named string types evaluate as strings in constant expressions but hit
-				// slog's default (!BADKEY, 1-slot) branch at runtime; inspect as key and
-				// explore both alignments.
 				checkKey(arg)
 				walk(i + 1)
 				walk(i + 2)
 				return
 			}
 			if isDefinitelyNonStringNonAttr(arg, info) {
-				// slog turns concrete non-string, non-Attr values into a single !BADKEY attr.
 				walk(i + 1)
 				return
 			}
-			// Ambiguous argument (e.g. interface/any or unresolved type): at runtime slog
-			// consumes 1 slot (Attr or !BADKEY) or 2 slots (string key + value). Explore
-			// both valid alignments in O(n) via visited.
 			checkUnresolved(arg)
 			walk(i + 1)
 			walk(i + 2)
@@ -852,17 +1616,26 @@ func scanFile(fset *token.FileSet, file *ast.File, info *types.Info, rules ruleS
 		walk(start)
 	}
 
-	handleSlogFunc := func(name string, args []ast.Expr) {
+	handleSlogFunc := func(name string, args []ast.Expr, hasEllipsis bool) {
 		if slogAttrConstructors[name] && len(args) >= 1 {
 			checkKey(args[0])
 			if name == "Group" {
-				scanKVArgs(args, 1)
+				scanKVArgs(args, 1, hasEllipsis)
 			}
 			return
 		}
-		if start, ok := slogKVFuncs[name]; ok && len(args) > start {
-			scanKVArgs(args, start)
+		if start, ok := slogKVFuncs[name]; ok && (len(args) > start || (hasEllipsis && len(args) >= start)) {
+			scanKVArgs(args, start, hasEllipsis)
 		}
+	}
+
+	fileHasFailedExternalImport := func() bool {
+		for _, p := range imports.allPaths {
+			if _, failed := failedImports[p]; failed {
+				return true
+			}
+		}
+		return false
 	}
 
 	ast.Inspect(file, func(n ast.Node) bool {
@@ -881,27 +1654,34 @@ func scanFile(fset *token.FileSet, file *ast.File, info *types.Info, rules ruleS
 			}
 
 		case *ast.CallExpr:
+			hasEllipsis := node.Ellipsis.IsValid()
 			switch fn := node.Fun.(type) {
 			case *ast.Ident:
-				// Dot-imported log/slog or ky-primitives/logging functions.
 				if obj, ok := info.Uses[fn]; ok && obj != nil {
-					if fObj, ok := obj.(*types.Func); ok && fObj.Pkg() != nil {
-						switch fObj.Pkg().Path() {
-						case loggingImportPath:
-							if declareConstructors[fObj.Name()] && len(node.Args) >= 1 {
-								checkKey(node.Args[0])
+					if fObj, ok := obj.(*types.Func); ok {
+						if fObj.Pkg() != nil {
+							switch fObj.Pkg().Path() {
+							case loggingImportPath:
+								if declareConstructors[fObj.Name()] && len(node.Args) >= 1 {
+									checkKey(node.Args[0])
+									return true
+								}
+							case slogImportPath:
+								handleSlogFunc(fObj.Name(), node.Args, hasEllipsis)
+								return true
 							}
-						case slogImportPath:
-							handleSlogFunc(fObj.Name(), node.Args)
+						}
+						if start, ok := forwarders[funcKeyOf(fObj)]; ok {
+							scanKVArgs(node.Args, start, hasEllipsis)
+							return true
 						}
 					}
 					return true
 				}
-				// Type info unavailable for identifier: only fall back when dot-imported.
 				if imports.loggingDot && declareConstructors[fn.Name] && len(node.Args) >= 1 {
 					checkKey(node.Args[0])
 				} else if imports.slogDot {
-					handleSlogFunc(fn.Name, node.Args)
+					handleSlogFunc(fn.Name, node.Args, hasEllipsis)
 				}
 				return true
 
@@ -916,39 +1696,75 @@ func scanFile(fset *token.FileSet, file *ast.File, info *types.Info, rules ruleS
 
 				// 2. log/slog package functions (including aliased imports)
 				if isSlogPkgCall(fn, info, imports.slogAliases) {
-					handleSlogFunc(name, node.Args)
+					handleSlogFunc(name, node.Args, hasEllipsis)
 					return true
 				}
 
-				// 3. *log/slog.Logger, *log/slog.Record, and custom logger wrappers (including embedded fields).
-				// Check stdlib slog types across all candidate receivers before wrapper-name heuristics
-				// so a wrapper embedding *slog.Logger still resolves With/WithGroup/Log.
+				// Method expressions like (*slog.Logger).Info(l, "msg", k, v) pass the
+				// receiver as Args[0], shifting every parameter index by +1.
+				argOffset := 0
+				if sel, ok := info.Selections[fn]; ok && sel != nil && sel.Kind() == types.MethodExpr {
+					argOffset = 1
+				}
+
+				// 3. Forwarded variadic wrapper functions or methods (local or imported local).
+				if fObj, ok := info.Uses[fn.Sel].(*types.Func); ok {
+					if start, ok := forwarders[funcKeyOf(fObj)]; ok {
+						scanKVArgs(node.Args, start+argOffset, hasEllipsis)
+						return true
+					}
+				}
+				if sel, ok := info.Selections[fn]; ok && sel != nil {
+					if fObj, ok := sel.Obj().(*types.Func); ok {
+						if start, ok := forwarders[funcKeyOf(fObj)]; ok {
+							scanKVArgs(node.Args, start+argOffset, hasEllipsis)
+							return true
+						}
+					}
+				}
+
+				// 4. *log/slog.Logger, *log/slog.Record, and custom logger wrappers (including embedded fields).
 				recvs := candidateReceiverTypes(fn, info)
 				for _, recvType := range recvs {
 					if isNamedType(recvType, slogImportPath, "Logger") {
-						if name == "WithGroup" && len(node.Args) >= 1 {
-							checkKey(node.Args[0])
+						if name == "WithGroup" && len(node.Args) > argOffset {
+							checkKey(node.Args[argOffset])
 							return true
 						}
-						if start, ok := slogKVFuncs[name]; ok && len(node.Args) > start {
-							scanKVArgs(node.Args, start)
+						if start, ok := slogKVFuncs[name]; ok && (len(node.Args) > start+argOffset || hasEllipsis) {
+							scanKVArgs(node.Args, start+argOffset, hasEllipsis)
 							return true
 						}
 						return true
 					}
 					if isNamedType(recvType, slogImportPath, "Record") {
-						if name == "Add" && len(node.Args) > 0 {
-							scanKVArgs(node.Args, 0)
+						if name == "Add" && (len(node.Args) > argOffset || hasEllipsis) {
+							scanKVArgs(node.Args, argOffset, hasEllipsis)
 						}
 						return true
 					}
 				}
 				for _, recvType := range recvs {
 					if isCustomLoggerWrapper(recvType) {
-						if start, ok := wrapperKVFuncs[name]; ok && len(node.Args) > start {
-							scanKVArgs(node.Args, start)
+						if start, ok := wrapperKVFuncs[name]; ok && (len(node.Args) > start+argOffset || hasEllipsis) {
+							scanKVArgs(node.Args, start+argOffset, hasEllipsis)
 						}
 						return true
+					}
+				}
+
+				// 5. Fail closed when a candidate receiver for a logging-shaped call is
+				// unresolved (e.g., broken build-tag set or undeclared identifier) when no
+				// external third-party import failure explains it. Package-qualified calls
+				// whose package identifier resolved cleanly (e.g. http.Error) have no receiver.
+				if id, ok := fn.X.(*ast.Ident); ok {
+					if _, isPkg := info.Uses[id].(*types.PkgName); isPkg {
+						return true
+					}
+				}
+				if isLoggingMethodCallShape(name, len(node.Args)-argOffset) && allReceiversInvalidOrMissing(recvs) {
+					if isUnresolvedIdentExpr(fn.X, info) || !fileHasFailedExternalImport() {
+						recordErr(fmt.Errorf("%s: cannot resolve receiver for logging-shaped call %s", fset.Position(fn.Pos()), name))
 					}
 				}
 			}
@@ -962,12 +1778,40 @@ func scanFile(fset *token.FileSet, file *ast.File, info *types.Info, rules ruleS
 	return out, nil
 }
 
-// unresolvedKeyError reports an error when a key expression in a logging call cannot be
-// resolved because it depends directly or transitively on an import that failed to load.
-func unresolvedKeyError(fset *token.FileSet, expr ast.Expr, info *types.Info, imports fileImports, failedImports map[string]error) error {
-	if len(failedImports) == 0 {
-		return nil
+func isLoggingMethodCallShape(name string, argCount int) bool {
+	if name == "WithGroup" {
+		return argCount >= 1
 	}
+	if start, ok := slogKVFuncs[name]; ok {
+		return argCount > start
+	}
+	return false
+}
+
+func allReceiversInvalidOrMissing(recvs []types.Type) bool {
+	if len(recvs) == 0 {
+		return true
+	}
+	for _, r := range recvs {
+		if r != nil && r != types.Typ[types.Invalid] {
+			return false
+		}
+	}
+	return true
+}
+
+func isUnresolvedIdentExpr(expr ast.Expr, info *types.Info) bool {
+	id, ok := expr.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	_, resolved := info.Uses[id]
+	return !resolved
+}
+
+// unresolvedKeyError reports an error when a key expression in a logging call cannot be
+// resolved — either due to a failed import or an unresolved/invalid identifier or type.
+func unresolvedKeyError(fset *token.FileSet, expr ast.Expr, info *types.Info, imports fileImports, failedImports map[string]error) error {
 	var err error
 	ast.Inspect(expr, func(n ast.Node) bool {
 		if err != nil {
@@ -983,6 +1827,8 @@ func unresolvedKeyError(fset *token.FileSet, expr ast.Expr, info *types.Info, im
 							return false
 						}
 					}
+					err = fmt.Errorf("%s: cannot resolve log key %s.%s", fset.Position(node.Pos()), id.Name, node.Sel.Name)
+					return false
 				}
 			}
 		case *ast.Ident:
@@ -993,6 +1839,8 @@ func unresolvedKeyError(fset *token.FileSet, expr ast.Expr, info *types.Info, im
 						return false
 					}
 				}
+				err = fmt.Errorf("%s: cannot resolve log key identifier %s", fset.Position(node.Pos()), node.Name)
+				return false
 			}
 		}
 		return true
@@ -1001,7 +1849,7 @@ func unresolvedKeyError(fset *token.FileSet, expr ast.Expr, info *types.Info, im
 		return err
 	}
 	if t := info.TypeOf(expr); t == nil || t == types.Typ[types.Invalid] {
-		return fmt.Errorf("%s: cannot resolve log key type with unresolved imports", fset.Position(expr.Pos()))
+		return fmt.Errorf("%s: cannot resolve log key expression type", fset.Position(expr.Pos()))
 	}
 	return nil
 }
@@ -1068,6 +1916,14 @@ func isDefinitelyNonStringNonAttr(expr ast.Expr, info *types.Info) bool {
 	default:
 		return true
 	}
+}
+
+func isSlogAttrSliceType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	sl, ok := t.Underlying().(*types.Slice)
+	return ok && isSlogAttrType(sl.Elem())
 }
 
 func isSlogAttrArg(expr ast.Expr, info *types.Info, imports fileImports) bool {

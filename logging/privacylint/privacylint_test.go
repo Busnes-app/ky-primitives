@@ -318,6 +318,11 @@ func emitConcreteNonStringBeforeSafeKey() {
 	// Concrete int consumes 1 slot (!BADKEY); "safe_key" is the key and "email" is its value.
 	slog.Info("event", 42, "safe_key", "email")
 }
+
+func emitMethodExprSafeValue() {
+	// Method expression shifts receiver into Args[0]; "status" is the key and "email" is its value.
+	(*slog.Logger).Info(slog.Default(), "event", "status", "email")
+}
 `
 	if err := os.WriteFile(filepath.Join(dir, "shadow.go"), []byte(src), 0o600); err != nil {
 		t.Fatal(err)
@@ -574,6 +579,182 @@ func emit() {
 	for missing := range want {
 		t.Errorf("missed violation %q", missing)
 	}
+}
+
+func TestScanDirBuildTaggedPackagesAndUnresolvedIdents(t *testing.T) {
+	t.Run("non_host_build_tagged_multi_file_package", func(t *testing.T) {
+		dir := t.TempDir()
+		commonSrc := `package sample
+
+const sharedSafeKey = "status"
+`
+		taggedConsts := `//go:build customplatform
+
+package sample
+
+const taggedEmailKey = "email"
+
+type taggedLogger struct{}
+
+func (*taggedLogger) Info(msg string, args ...any) {}
+`
+		taggedEmit := `//go:build customplatform
+
+package sample
+
+import "log/slog"
+
+func emitTagged(l *taggedLogger) {
+	slog.Info("a", sharedSafeKey, "ok", taggedEmailKey, "a@b.c")
+	l.Info("b", "peer_ip", "1.2.3.4")
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "common.go"), []byte(commonSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "consts_tagged.go"), []byte(taggedConsts), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "emit_tagged.go"), []byte(taggedEmit), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := ScanDir(dir, Options{})
+		if err != nil {
+			t.Fatalf("ScanDir: %v", err)
+		}
+		want := map[string]bool{"email": true, "peer_ip": true}
+		if len(got) != len(want) {
+			t.Fatalf("got %d violations %v, want %d", len(got), got, len(want))
+		}
+		for _, v := range got {
+			if !want[v.Key] {
+				t.Errorf("unexpected violation: %s", v)
+			}
+			delete(want, v.Key)
+		}
+		for missing := range want {
+			t.Errorf("missed violation %q", missing)
+		}
+	})
+
+	t.Run("fails_closed_on_unresolved_key_without_import_error", func(t *testing.T) {
+		dir := t.TempDir()
+		src := `package sample
+
+import "log/slog"
+
+func emit() {
+	slog.Info("x", undeclaredKey, "v")
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "bad.go"), []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ScanDir(dir, Options{}); err == nil {
+			t.Fatal("ScanDir succeeded with unresolved key identifier; want fail-closed error")
+		}
+	})
+
+	t.Run("fails_closed_on_unresolved_receiver_without_import_error", func(t *testing.T) {
+		dir := t.TempDir()
+		src := `package sample
+
+func emit() {
+	undeclaredLogger.Info("x", "email", "a@b.c")
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "bad.go"), []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ScanDir(dir, Options{}); err == nil {
+			t.Fatal("ScanDir succeeded with unresolved receiver identifier; want fail-closed error")
+		}
+	})
+}
+
+func TestScanDirInspectsExpandedVariadicArgs(t *testing.T) {
+	t.Run("flattens_literals_appends_and_traces_wrappers", func(t *testing.T) {
+		dir := t.TempDir()
+		src := `package sample
+
+import "log/slog"
+
+func wrapLog(msg string, args ...any) {
+	slog.Info(msg, args...)
+}
+
+func wrapPrepend(msg string, args ...any) {
+	all := append([]any{"recovery_share", "s"}, args...)
+	slog.Info(msg, all...)
+}
+
+func emit() {
+	slog.Info("inline", []any{"status", "ok", "email", "a@b.c"}...)
+
+	args := []any{"status", "ok"}
+	args = append(args, "password", "secret")
+	slog.Info("local-append", args...)
+
+	wrapLog("forwarded", "peer_ip", "1.2.3.4")
+	wrapPrepend("forwarded-prepend", "message_body", "hello")
+
+	// Method expression with forbidden key must also be caught.
+	(*slog.Logger).Info(slog.Default(), "method-expr", "user_agent", "Mozilla")
+
+	// Safe expanded slice must pass cleanly.
+	safe := []any{"status", "ok", "ip_hash", "iph_0123456789abcdef"}
+	slog.Info("safe", safe...)
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "ellipsis.go"), []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ScanDir(dir, Options{})
+		if err != nil {
+			t.Fatalf("ScanDir: %v", err)
+		}
+		want := map[string]bool{
+			"email":          true,
+			"password":       true,
+			"peer_ip":        true,
+			"recovery_share": true,
+			"message_body":   true,
+			"user_agent":     true,
+		}
+		if len(got) != len(want) {
+			t.Fatalf("got %d violations %v, want %d", len(got), got, len(want))
+		}
+		for _, v := range got {
+			if !want[v.Key] {
+				t.Errorf("unexpected violation: %s", v)
+			}
+			delete(want, v.Key)
+		}
+		for missing := range want {
+			t.Errorf("missed violation %q", missing)
+		}
+	})
+
+	t.Run("fails_closed_on_opaque_expanded_slice", func(t *testing.T) {
+		dir := t.TempDir()
+		src := `package sample
+
+import "log/slog"
+
+func dynamicArgs() []any { return nil }
+
+func emit() {
+	slog.Info("opaque", dynamicArgs()...)
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "opaque.go"), []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ScanDir(dir, Options{}); err == nil {
+			t.Fatal("ScanDir succeeded with opaque expanded variadic slice; want fail-closed error")
+		}
+	})
 }
 
 func TestKyPrimitivesSelfClean(t *testing.T) {
