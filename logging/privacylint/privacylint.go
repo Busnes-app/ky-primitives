@@ -312,12 +312,17 @@ func collectConstSpecs(gd *ast.GenDecl, consts map[string]string) {
 			continue
 		}
 		for i, name := range vs.Names {
-			if name.Name == "_" || i >= len(vs.Values) {
+			if name.Name == "_" {
 				continue
 			}
-			if val, ok := evalStringExpr(vs.Values[i], consts); ok {
-				consts[name.Name] = val
+			if i < len(vs.Values) {
+				if val, ok := evalStringExpr(vs.Values[i], consts); ok {
+					consts[name.Name] = val
+					continue
+				}
 			}
+			// A shadowing const whose value cannot be evaluated must still shadow any outer const.
+			delete(consts, name.Name)
 		}
 	}
 }
@@ -386,9 +391,16 @@ func scanFile(fset *token.FileSet, file *ast.File, pkgConsts map[string]string, 
 				i++
 				continue
 			}
-			checkKey(args[i], consts)
-			// Key/value pair (even when the key is a dynamic expression) occupies two slots.
-			i += 2
+			if _, ok := evalStringExpr(args[i], consts); ok {
+				checkKey(args[i], consts)
+				i += 2
+				continue
+			}
+			// An unresolved identifier or call could be either a standalone slog.Attr
+			// (1 slot) or a dynamic string key (2 slots). Stop positional KV scanning
+			// here so remaining values cannot be misaligned as keys; nested slog.Attr
+			// constructors/literals are still checked by the AST walk.
+			break
 		}
 	}
 

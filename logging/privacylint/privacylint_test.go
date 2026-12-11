@@ -205,6 +205,15 @@ func emitParam(key string) {
 func emitDynamic(dynamicKey string) {
 	// Dynamic key paired with a string value "email" must not misalign and flag the value.
 	slog.Info("event", dynamicKey, "email", slog.String("status", "ok"), "user_id", "u_1")
+	// A slog.Attr variable occupies one slot; subsequent safe KV pairs with value "email" must not misalign.
+	attr := slog.String("status", "ok")
+	slog.Info("event", attr, "reason_code", "email")
+}
+
+func emitUnresolvedConstShadow() {
+	// A shadowing const whose value cannot be resolved statically must still clear outer const key = "email".
+	const key = unknownExternalConst
+	slog.Info("event", key, "ok")
 }
 
 func emitLocalShadow() {
