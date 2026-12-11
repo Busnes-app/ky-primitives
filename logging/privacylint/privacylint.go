@@ -380,12 +380,14 @@ func scanFile(fset *token.FileSet, file *ast.File, pkgConsts map[string]string, 
 
 	scanKVArgs := func(args []ast.Expr, start int, consts map[string]string) {
 		for i := start; i < len(args); {
-			if _, ok := evalStringExpr(args[i], consts); !ok {
-				// Could be a slog.Attr or helper expression; inspect next arg individually.
+			if isSlogAttrExpr(args[i], imports.slogAliases) {
+				// Standalone slog.Attr argument occupies one slot; its own key is checked
+				// by the CompositeLit / CallExpr visitor.
 				i++
 				continue
 			}
 			checkKey(args[i], consts)
+			// Key/value pair (even when the key is a dynamic expression) occupies two slots.
 			i += 2
 		}
 	}
@@ -397,19 +399,34 @@ func scanFile(fset *token.FileSet, file *ast.File, pkgConsts map[string]string, 
 		}
 		switch node := n.(type) {
 		case *ast.FuncDecl:
+			localConsts := maps.Clone(consts)
 			localLoggers := maps.Clone(loggers)
+			shadowFieldList(node.Recv, localConsts)
+			shadowFuncType(node.Type, localConsts)
 			collectParamLoggers(node.Type, imports.slogAliases, localLoggers)
 			if node.Body != nil {
-				walk(node.Body, consts, localLoggers)
+				walk(node.Body, localConsts, localLoggers)
 			}
 			return
 
 		case *ast.FuncLit:
+			localConsts := maps.Clone(consts)
 			localLoggers := maps.Clone(loggers)
+			shadowFuncType(node.Type, localConsts)
 			collectParamLoggers(node.Type, imports.slogAliases, localLoggers)
 			if node.Body != nil {
-				walk(node.Body, consts, localLoggers)
+				walk(node.Body, localConsts, localLoggers)
 			}
+			return
+
+		case *ast.RangeStmt:
+			localConsts := maps.Clone(consts)
+			if node.Tok == token.DEFINE {
+				shadowExpr(node.Key, localConsts)
+				shadowExpr(node.Value, localConsts)
+			}
+			walk(node.X, consts, loggers)
+			walk(node.Body, localConsts, loggers)
 			return
 
 		case *ast.BlockStmt:
@@ -418,10 +435,20 @@ func scanFile(fset *token.FileSet, file *ast.File, pkgConsts map[string]string, 
 			for _, stmt := range node.List {
 				switch s := stmt.(type) {
 				case *ast.DeclStmt:
-					if gd, ok := s.Decl.(*ast.GenDecl); ok && gd.Tok == token.CONST {
-						collectConstSpecs(gd, localConsts)
+					if gd, ok := s.Decl.(*ast.GenDecl); ok {
+						switch gd.Tok {
+						case token.CONST:
+							collectConstSpecs(gd, localConsts)
+						case token.VAR:
+							shadowVarSpecs(gd, localConsts)
+						}
 					}
 				case *ast.AssignStmt:
+					if s.Tok == token.DEFINE {
+						for _, lhs := range s.Lhs {
+							shadowExpr(lhs, localConsts)
+						}
+					}
 					for i, lhs := range s.Lhs {
 						id, ok := lhs.(*ast.Ident)
 						if !ok || id.Name == "_" || i >= len(s.Rhs) {
@@ -510,6 +537,55 @@ func isSlogLoggerType(expr ast.Expr, slogAliases map[string]bool) bool {
 	}
 	sel, ok := expr.(*ast.SelectorExpr)
 	return ok && sel.Sel.Name == "Logger" && isAlias(sel.X, slogAliases)
+}
+
+func isSlogAttrExpr(expr ast.Expr, slogAliases map[string]bool) bool {
+	switch e := expr.(type) {
+	case *ast.CallExpr:
+		sel, ok := e.Fun.(*ast.SelectorExpr)
+		return ok && attrConstructors[sel.Sel.Name] && isAlias(sel.X, slogAliases)
+	case *ast.CompositeLit:
+		sel, ok := e.Type.(*ast.SelectorExpr)
+		return ok && sel.Sel.Name == "Attr" && isAlias(sel.X, slogAliases)
+	}
+	return false
+}
+
+func shadowFieldList(fl *ast.FieldList, consts map[string]string) {
+	if fl == nil {
+		return
+	}
+	for _, field := range fl.List {
+		for _, name := range field.Names {
+			delete(consts, name.Name)
+		}
+	}
+}
+
+func shadowFuncType(ft *ast.FuncType, consts map[string]string) {
+	if ft == nil {
+		return
+	}
+	shadowFieldList(ft.Params, consts)
+	shadowFieldList(ft.Results, consts)
+}
+
+func shadowVarSpecs(gd *ast.GenDecl, consts map[string]string) {
+	for _, spec := range gd.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		for _, name := range vs.Names {
+			delete(consts, name.Name)
+		}
+	}
+}
+
+func shadowExpr(expr ast.Expr, consts map[string]string) {
+	if id, ok := expr.(*ast.Ident); ok {
+		delete(consts, id.Name)
+	}
 }
 
 func evalStringExpr(expr ast.Expr, consts map[string]string) (string, bool) {

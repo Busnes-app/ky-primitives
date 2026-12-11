@@ -189,6 +189,46 @@ func f() {
 	}
 }
 
+func TestScanDirAvoidsFalsePositivesOnDynamicKeysAndShadowing(t *testing.T) {
+	dir := t.TempDir()
+	src := `package sample
+
+import "log/slog"
+
+const key = "email"
+
+func emitParam(key string) {
+	// Parameter shadows package const "email"; must not be flagged.
+	slog.Info("event", key, "value")
+}
+
+func emitDynamic(dynamicKey string) {
+	// Dynamic key paired with a string value "email" must not misalign and flag the value.
+	slog.Info("event", dynamicKey, "email", slog.String("status", "ok"), "user_id", "u_1")
+}
+
+func emitLocalShadow() {
+	key := "status"
+	slog.Info("event", key, "email")
+}
+
+func emitVarShadow() {
+	var key = "status"
+	slog.Info("event", key, "password")
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "shadow.go"), []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ScanDir(dir, Options{})
+	if err != nil {
+		t.Fatalf("ScanDir: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("got false-positive violations %v, want 0", got)
+	}
+}
+
 func TestKyPrimitivesSelfClean(t *testing.T) {
 	AssertNoPIIFields(t, "../..", Options{})
 }
