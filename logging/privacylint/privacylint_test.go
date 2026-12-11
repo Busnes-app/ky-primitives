@@ -235,6 +235,27 @@ func emitInitScopes(enabled bool, x any) {
 		slog.Info("event", key, "typeswitch")
 	}
 }
+
+func emitCaseAndCommScopes(n int, ch <-chan string) {
+	const safeKey = "status"
+	switch n {
+	case 1:
+		const safeKey = "email"
+		_ = safeKey
+	case 2:
+		// Must not inherit case 1's const safeKey = "email".
+		slog.Info("event", safeKey, "ok")
+	}
+	select {
+	case key := <-ch:
+		// CommClause short decl shadows package const key = "email".
+		slog.Info("event", key, "ok")
+	default:
+		const safeKey = "password"
+		_ = safeKey
+	}
+	slog.Info("event", safeKey, "ok")
+}
 `
 	if err := os.WriteFile(filepath.Join(dir, "shadow.go"), []byte(src), 0o600); err != nil {
 		t.Fatal(err)

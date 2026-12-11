@@ -480,6 +480,31 @@ func scanFile(fset *token.FileSet, file *ast.File, pkgConsts map[string]string, 
 			walk(node.Body, localConsts, loggers)
 			return
 
+		case *ast.CaseClause:
+			for _, expr := range node.List {
+				walk(expr, consts, loggers)
+			}
+			localConsts := maps.Clone(consts)
+			localLoggers := maps.Clone(loggers)
+			for _, stmt := range node.Body {
+				applyStmtBindings(stmt, localConsts, localLoggers, imports.slogAliases)
+				walk(stmt, localConsts, localLoggers)
+			}
+			return
+
+		case *ast.CommClause:
+			localConsts := maps.Clone(consts)
+			localLoggers := maps.Clone(loggers)
+			if node.Comm != nil {
+				applyStmtBindings(node.Comm, localConsts, localLoggers, imports.slogAliases)
+				walk(node.Comm, localConsts, localLoggers)
+			}
+			for _, stmt := range node.Body {
+				applyStmtBindings(stmt, localConsts, localLoggers, imports.slogAliases)
+				walk(stmt, localConsts, localLoggers)
+			}
+			return
+
 		case *ast.BlockStmt:
 			localConsts := maps.Clone(consts)
 			localLoggers := maps.Clone(loggers)
