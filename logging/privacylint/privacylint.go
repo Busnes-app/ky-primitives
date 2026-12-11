@@ -1,5 +1,5 @@
-// Package privacylint provides a reusable Go AST test helper that guards against
-// logging PII, raw IP addresses, or credentials as structured log field names.
+// Package privacylint provides a reusable Go AST + go/types test helper that guards
+// against logging PII, raw IP addresses, or credentials as structured log field names.
 //
 // Products import this package in a single *_test.go file and call
 // privacylint.AssertNoPIIFields(t, ".", privacylint.Options{}) so CI blocks regressions
@@ -9,14 +9,18 @@ package privacylint
 import (
 	"fmt"
 	"go/ast"
+	"go/constant"
+	"go/importer"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io/fs"
 	"maps"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 const (
@@ -41,11 +45,11 @@ type Options struct {
 	// to skip in addition to hidden directories, "vendor", and "testdata".
 	SkipDirs []string
 
-	// ExtraForbidden adds product-specific forbidden field names (lowercased) mapped to
-	// the reason they are forbidden.
+	// ExtraForbidden adds product-specific forbidden field names mapped to the reason
+	// they are forbidden.
 	ExtraForbidden map[string]string
 
-	// AllowKeys exempts specific exact keys from forbidden checks when a product has a
+	// AllowKeys exempts specific keys from forbidden checks when a product has a
 	// documented, non-PII meaning for that key name.
 	AllowKeys []string
 }
@@ -65,6 +69,7 @@ func DefaultForbiddenKeys() map[string]string {
 		"email":          "email addresses are PII; log opaque user_id instead",
 		"user_email":     "email addresses are PII; log opaque user_id instead",
 		"username":       "usernames are PII; log opaque user_id instead",
+		"user_name":      "usernames are PII; log opaque user_id instead",
 		"actor_username": "usernames are PII; log opaque actor_id instead",
 		"display_name":   "display names are PII; log opaque user_id instead",
 		"sender":         "sender addresses are correspondence PII",
@@ -91,8 +96,6 @@ func DefaultForbiddenKeys() map[string]string {
 	}
 }
 
-// forbiddenTokens matches underscore-delimited tokens or multi-token suffixes/phrases
-// inside compound field names (such as "refresh_token", "client_secret", "backup_password_hash").
 var forbiddenSingleTokens = map[string]string{
 	"password":      "credentials must never be logged",
 	"passwd":        "credentials must never be logged",
@@ -122,6 +125,8 @@ var forbiddenSubstrings = []struct {
 	{"recovery_code", "recovery codes must never be logged"},
 	{"share_value", "custodian share values must never be logged"},
 	{"user_agent", "User-Agent strings are client fingerprinting PII"},
+	{"user_name", "usernames are PII; log opaque user_id instead"},
+	{"q_name", "DNS query names are browsing-history PII"},
 	{"remote_ip", "raw IP addresses must not be logged; use ip_hash from ky-primitives/iphash"},
 	{"client_ip", "raw IP addresses must not be logged; use ip_hash from ky-primitives/iphash"},
 	{"ip_address", "raw IP addresses must not be logged; use ip_hash from ky-primitives/iphash"},
@@ -129,9 +134,9 @@ var forbiddenSubstrings = []struct {
 	{"display_name", "display names are PII; log opaque user_id instead"},
 }
 
-// structuredLogFuncs maps structured logging method/function names to the argument index
-// where alternating key/value pairs (or slog.Attr values) start.
-var structuredLogFuncs = map[string]int{
+// slogKVFuncs maps log/slog package functions and *slog.Logger methods to the argument
+// index where alternating key/value pairs (or slog.Attr values) start.
+var slogKVFuncs = map[string]int{
 	"Debug":        1,
 	"Info":         1,
 	"Warn":         1,
@@ -144,18 +149,32 @@ var structuredLogFuncs = map[string]int{
 	"With":         0,
 }
 
-// attrConstructors are slog.Attr constructors whose first argument is the attribute key.
-var attrConstructors = map[string]bool{
-	"String":   true,
-	"Int":      true,
-	"Int64":    true,
-	"Uint64":   true,
-	"Float64":  true,
-	"Bool":     true,
-	"Time":     true,
-	"Duration": true,
-	"Any":      true,
-	"Group":    true,
+// wrapperKVFuncs maps common product wrapper logger methods (for non-slog custom logger
+// wrappers) to their KV start index.
+var wrapperKVFuncs = map[string]int{
+	"Debug":        1,
+	"Info":         1,
+	"Warn":         1,
+	"Error":        1,
+	"DebugContext": 2,
+	"InfoContext":  2,
+	"WarnContext":  2,
+	"ErrorContext": 2,
+}
+
+// slogAttrConstructors are log/slog functions whose first argument is an attribute key.
+var slogAttrConstructors = map[string]bool{
+	"String":     true,
+	"Int":        true,
+	"Int64":      true,
+	"Uint64":     true,
+	"Float64":    true,
+	"Bool":       true,
+	"Time":       true,
+	"Duration":   true,
+	"Any":        true,
+	"Group":      true,
+	"GroupAttrs": true,
 }
 
 // declareConstructors are ky-primitives/logging field declaration functions whose first
@@ -176,21 +195,57 @@ type ruleSet struct {
 func newRuleSet(opts Options) ruleSet {
 	exact := DefaultForbiddenKeys()
 	for k, why := range opts.ExtraForbidden {
-		exact[strings.ToLower(k)] = why
+		exact[normalizeKey(k)] = why
+		exact[strings.ToLower(strings.TrimSpace(k))] = why
 	}
-	allow := make(map[string]bool, len(opts.AllowKeys))
+	allow := make(map[string]bool, len(opts.AllowKeys)*2)
 	for _, a := range opts.AllowKeys {
-		norm := strings.ToLower(a)
+		raw := strings.ToLower(strings.TrimSpace(a))
+		norm := normalizeKey(a)
+		allow[raw] = true
 		allow[norm] = true
+		delete(exact, raw)
 		delete(exact, norm)
 	}
 	return ruleSet{exact: maps.Clone(exact), allow: allow}
 }
 
+// normalizeKey splits camelCase and PascalCase word boundaries with underscores before
+// lowercasing so compound keys like "userEmail", "sessionToken", "remoteIP", and "APIKey"
+// normalize to "user_email", "session_token", "remote_ip", and "api_key".
+func normalizeKey(key string) string {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return ""
+	}
+	runes := []rune(trimmed)
+	var b strings.Builder
+	b.Grow(len(trimmed) + 4)
+	for i, r := range runes {
+		if r == '-' || r == '.' || r == ' ' {
+			b.WriteByte('_')
+			continue
+		}
+		if i > 0 && unicode.IsUpper(r) {
+			prev := runes[i-1]
+			nextIsLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextIsLower) {
+				b.WriteByte('_')
+			}
+		}
+		b.WriteRune(unicode.ToLower(r))
+	}
+	return b.String()
+}
+
 func (r ruleSet) check(key string) (string, bool) {
-	norm := strings.ToLower(strings.TrimSpace(key))
-	if norm == "" || r.allow[norm] {
+	raw := strings.ToLower(strings.TrimSpace(key))
+	norm := normalizeKey(key)
+	if norm == "" || r.allow[raw] || r.allow[norm] {
 		return "", false
+	}
+	if why, bad := r.exact[raw]; bad {
+		return why, true
 	}
 	if why, bad := r.exact[norm]; bad {
 		return why, true
@@ -200,18 +255,12 @@ func (r ruleSet) check(key string) (string, bool) {
 			return sub.reason, true
 		}
 	}
-	for _, tok := range splitTokens(norm) {
+	for _, tok := range strings.FieldsFunc(norm, func(c rune) bool { return c == '_' }) {
 		if why, bad := forbiddenSingleTokens[tok]; bad {
 			return why, true
 		}
 	}
 	return "", false
-}
-
-func splitTokens(s string) []string {
-	return strings.FieldsFunc(s, func(r rune) bool {
-		return r == '_' || r == '-' || r == '.' || r == ' '
-	})
 }
 
 // AssertNoPIIFields scans every non-test Go file under root and fails t for any
@@ -227,7 +276,8 @@ func AssertNoPIIFields(t testing.TB, root string, opts Options) {
 	}
 }
 
-// ScanDir walks non-test Go files under root and returns every forbidden log field usage.
+// ScanDir walks non-test Go files under root, type-checks each package with go/types,
+// and returns every forbidden log field usage.
 func ScanDir(root string, opts Options) ([]Violation, error) {
 	rules := newRuleSet(opts)
 	skipSet := make(map[string]bool, len(opts.SkipDirs))
@@ -235,11 +285,14 @@ func ScanDir(root string, opts Options) ([]Violation, error) {
 		skipSet[filepath.ToSlash(filepath.Clean(d))] = true
 	}
 
-	// Group parsed files by directory so package-level string constants declared in one
-	// file resolve when referenced in another file of the same package.
+	type pkgKey struct {
+		dir string
+		pkg string
+	}
+
 	fset := token.NewFileSet()
-	byDir := make(map[string][]*ast.File)
-	var dirOrder []string
+	byPkg := make(map[pkgKey][]*ast.File)
+	var pkgOrder []pkgKey
 
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -262,69 +315,42 @@ func ScanDir(root string, opts Options) ([]Violation, error) {
 		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
-		file, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		file, err := parser.ParseFile(fset, path, nil, 0)
 		if err != nil {
 			return fmt.Errorf("parse %s: %w", path, err)
 		}
-		dir := filepath.Dir(path)
-		if _, seen := byDir[dir]; !seen {
-			dirOrder = append(dirOrder, dir)
+		k := pkgKey{dir: filepath.Dir(path), pkg: file.Name.Name}
+		if _, seen := byPkg[k]; !seen {
+			pkgOrder = append(pkgOrder, k)
 		}
-		byDir[dir] = append(byDir[dir], file)
+		byPkg[k] = append(byPkg[k], file)
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 
+	stdImporter := importer.Default()
 	var violations []Violation
-	for _, dir := range dirOrder {
-		files := byDir[dir]
-		pkgConsts := collectPackageConsts(files)
+	for _, k := range pkgOrder {
+		files := byPkg[k]
+		info := &types.Info{
+			Types:      make(map[ast.Expr]types.TypeAndValue),
+			Defs:       make(map[*ast.Ident]types.Object),
+			Uses:       make(map[*ast.Ident]types.Object),
+			Selections: make(map[*ast.SelectorExpr]*types.Selection),
+		}
+		conf := types.Config{
+			Importer:                 stdImporter,
+			Error:                    func(error) {}, // partial type info still resolves stdlib log/slog and local consts
+			DisableUnusedImportCheck: true,
+		}
+		_, _ = conf.Check(k.pkg, fset, files, info)
 		for _, file := range files {
-			violations = append(violations, scanFile(fset, file, pkgConsts, rules)...)
+			violations = append(violations, scanFile(fset, file, info, rules)...)
 		}
 	}
 	return violations, nil
-}
-
-func collectPackageConsts(files []*ast.File) map[string]string {
-	consts := make(map[string]string)
-	// Two passes resolve simple cross-file constant chains (const a = "x"; const b = a + "_y").
-	for range 2 {
-		for _, file := range files {
-			for _, decl := range file.Decls {
-				gd, ok := decl.(*ast.GenDecl)
-				if !ok || gd.Tok != token.CONST {
-					continue
-				}
-				collectConstSpecs(gd, consts)
-			}
-		}
-	}
-	return consts
-}
-
-func collectConstSpecs(gd *ast.GenDecl, consts map[string]string) {
-	for _, spec := range gd.Specs {
-		vs, ok := spec.(*ast.ValueSpec)
-		if !ok {
-			continue
-		}
-		for i, name := range vs.Names {
-			if name.Name == "_" {
-				continue
-			}
-			if i < len(vs.Values) {
-				if val, ok := evalStringExpr(vs.Values[i], consts); ok {
-					consts[name.Name] = val
-					continue
-				}
-			}
-			// A shadowing const whose value cannot be evaluated must still shadow any outer const.
-			delete(consts, name.Name)
-		}
-	}
 }
 
 type fileImports struct {
@@ -365,12 +391,12 @@ func parseImports(file *ast.File) fileImports {
 	return fi
 }
 
-func scanFile(fset *token.FileSet, file *ast.File, pkgConsts map[string]string, rules ruleSet) []Violation {
+func scanFile(fset *token.FileSet, file *ast.File, info *types.Info, rules ruleSet) []Violation {
 	imports := parseImports(file)
 	var out []Violation
 
-	checkKey := func(expr ast.Expr, consts map[string]string) {
-		key, ok := evalStringExpr(expr, consts)
+	checkKey := func(expr ast.Expr) {
+		key, ok := evalTypedString(expr, info)
 		if !ok {
 			return
 		}
@@ -383,364 +409,222 @@ func scanFile(fset *token.FileSet, file *ast.File, pkgConsts map[string]string, 
 		}
 	}
 
-	scanKVArgs := func(args []ast.Expr, start int, consts map[string]string) {
+	scanKVArgs := func(args []ast.Expr, start int) {
 		for i := start; i < len(args); {
-			if isSlogAttrExpr(args[i], imports.slogAliases) {
-				// Standalone slog.Attr argument occupies one slot; its own key is checked
-				// by the CompositeLit / CallExpr visitor.
+			arg := args[i]
+			if isSlogAttrArg(arg, info, imports.slogAliases) {
 				i++
 				continue
 			}
-			if _, ok := evalStringExpr(args[i], consts); ok {
-				checkKey(args[i], consts)
+			if isStringArg(arg, info) {
+				checkKey(arg)
 				i += 2
 				continue
 			}
-			// An unresolved identifier or call could be either a standalone slog.Attr
-			// (1 slot) or a dynamic string key (2 slots). Stop positional KV scanning
-			// here so remaining values cannot be misaligned as keys; nested slog.Attr
-			// constructors/literals are still checked by the AST walk.
+			// Neither a slog.Attr nor a statically known string (e.g. an untyped `any`
+			// variable whose runtime value could be either a 1-slot Attr or a 2-slot key).
+			// Stop positional KV scanning here to avoid misaligning subsequent arguments;
+			// nested slog.Attr literals/constructors are still inspected by ast.Inspect.
 			break
 		}
 	}
 
-	var walk func(n ast.Node, consts map[string]string, loggers map[string]bool)
-	walk = func(n ast.Node, consts map[string]string, loggers map[string]bool) {
-		if n == nil {
-			return
-		}
+	ast.Inspect(file, func(n ast.Node) bool {
 		switch node := n.(type) {
-		case *ast.FuncDecl:
-			localConsts := maps.Clone(consts)
-			localLoggers := maps.Clone(loggers)
-			shadowFieldList(node.Recv, localConsts)
-			shadowFuncType(node.Type, localConsts)
-			collectParamLoggers(node.Type, imports.slogAliases, localLoggers)
-			if node.Body != nil {
-				walk(node.Body, localConsts, localLoggers)
-			}
-			return
-
-		case *ast.FuncLit:
-			localConsts := maps.Clone(consts)
-			localLoggers := maps.Clone(loggers)
-			shadowFuncType(node.Type, localConsts)
-			collectParamLoggers(node.Type, imports.slogAliases, localLoggers)
-			if node.Body != nil {
-				walk(node.Body, localConsts, localLoggers)
-			}
-			return
-
-		case *ast.IfStmt:
-			localConsts := maps.Clone(consts)
-			localLoggers := maps.Clone(loggers)
-			if node.Init != nil {
-				applyStmtBindings(node.Init, localConsts, localLoggers, imports.slogAliases)
-				walk(node.Init, localConsts, localLoggers)
-			}
-			walk(node.Cond, localConsts, localLoggers)
-			walk(node.Body, localConsts, localLoggers)
-			if node.Else != nil {
-				walk(node.Else, localConsts, localLoggers)
-			}
-			return
-
-		case *ast.ForStmt:
-			localConsts := maps.Clone(consts)
-			localLoggers := maps.Clone(loggers)
-			if node.Init != nil {
-				applyStmtBindings(node.Init, localConsts, localLoggers, imports.slogAliases)
-				walk(node.Init, localConsts, localLoggers)
-			}
-			walk(node.Cond, localConsts, localLoggers)
-			walk(node.Post, localConsts, localLoggers)
-			walk(node.Body, localConsts, localLoggers)
-			return
-
-		case *ast.SwitchStmt:
-			localConsts := maps.Clone(consts)
-			localLoggers := maps.Clone(loggers)
-			if node.Init != nil {
-				applyStmtBindings(node.Init, localConsts, localLoggers, imports.slogAliases)
-				walk(node.Init, localConsts, localLoggers)
-			}
-			walk(node.Tag, localConsts, localLoggers)
-			walk(node.Body, localConsts, localLoggers)
-			return
-
-		case *ast.TypeSwitchStmt:
-			localConsts := maps.Clone(consts)
-			localLoggers := maps.Clone(loggers)
-			if node.Init != nil {
-				applyStmtBindings(node.Init, localConsts, localLoggers, imports.slogAliases)
-				walk(node.Init, localConsts, localLoggers)
-			}
-			if node.Assign != nil {
-				applyStmtBindings(node.Assign, localConsts, localLoggers, imports.slogAliases)
-				walk(node.Assign, localConsts, localLoggers)
-			}
-			walk(node.Body, localConsts, localLoggers)
-			return
-
-		case *ast.RangeStmt:
-			localConsts := maps.Clone(consts)
-			if node.Tok == token.DEFINE {
-				shadowExpr(node.Key, localConsts)
-				shadowExpr(node.Value, localConsts)
-			}
-			walk(node.X, consts, loggers)
-			walk(node.Body, localConsts, loggers)
-			return
-
-		case *ast.CaseClause:
-			for _, expr := range node.List {
-				walk(expr, consts, loggers)
-			}
-			localConsts := maps.Clone(consts)
-			localLoggers := maps.Clone(loggers)
-			for _, stmt := range node.Body {
-				applyStmtBindings(stmt, localConsts, localLoggers, imports.slogAliases)
-				walk(stmt, localConsts, localLoggers)
-			}
-			return
-
-		case *ast.CommClause:
-			localConsts := maps.Clone(consts)
-			localLoggers := maps.Clone(loggers)
-			if node.Comm != nil {
-				applyStmtBindings(node.Comm, localConsts, localLoggers, imports.slogAliases)
-				walk(node.Comm, localConsts, localLoggers)
-			}
-			for _, stmt := range node.Body {
-				applyStmtBindings(stmt, localConsts, localLoggers, imports.slogAliases)
-				walk(stmt, localConsts, localLoggers)
-			}
-			return
-
-		case *ast.BlockStmt:
-			localConsts := maps.Clone(consts)
-			localLoggers := maps.Clone(loggers)
-			for _, stmt := range node.List {
-				applyStmtBindings(stmt, localConsts, localLoggers, imports.slogAliases)
-				walk(stmt, localConsts, localLoggers)
-			}
-			return
-
 		case *ast.CompositeLit:
-			// Catch slog.Attr{Key: "email", ...} and positional slog.Attr{"email", ...}
-			if sel, ok := node.Type.(*ast.SelectorExpr); ok && sel.Sel.Name == "Attr" && isAlias(sel.X, imports.slogAliases) {
-				if len(node.Elts) > 0 {
-					for idx, elt := range node.Elts {
-						if kv, ok := elt.(*ast.KeyValueExpr); ok {
-							if id, ok := kv.Key.(*ast.Ident); ok && id.Name == "Key" {
-								checkKey(kv.Value, consts)
-							}
-						} else if idx == 0 {
-							checkKey(elt, consts)
+			if isSlogAttrType(info.TypeOf(node)) || isSlogAttrCompositeAST(node, imports.slogAliases) {
+				for idx, elt := range node.Elts {
+					if kv, ok := elt.(*ast.KeyValueExpr); ok {
+						if id, ok := kv.Key.(*ast.Ident); ok && id.Name == "Key" {
+							checkKey(kv.Value)
 						}
+					} else if idx == 0 {
+						checkKey(elt)
 					}
 				}
 			}
 
 		case *ast.CallExpr:
-			if sel, ok := node.Fun.(*ast.SelectorExpr); ok {
-				name := sel.Sel.Name
+			sel, ok := node.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			name := sel.Sel.Name
 
-				// 1. logging.Declare*(key)
-				if declareConstructors[name] && len(node.Args) >= 1 && (isAlias(sel.X, imports.loggingAliases) || isLoggingName(sel.X)) {
-					checkKey(node.Args[0], consts)
-				}
+			// 1. ky-primitives/logging.Declare*(key)
+			if declareConstructors[name] && len(node.Args) >= 1 && isLoggingCall(sel, info, imports.loggingAliases) {
+				checkKey(node.Args[0])
+				return true
+			}
 
-				// 2. slog.String/Int/Any/Group/...(key, ...)
-				if attrConstructors[name] && len(node.Args) >= 2 && isAlias(sel.X, imports.slogAliases) {
-					checkKey(node.Args[0], consts)
+			// 2. log/slog package functions (including aliased imports)
+			if isSlogPkgCall(sel, info, imports.slogAliases) {
+				if slogAttrConstructors[name] && len(node.Args) >= 1 {
+					checkKey(node.Args[0])
 					if name == "Group" {
-						scanKVArgs(node.Args, 1, consts)
+						scanKVArgs(node.Args, 1)
 					}
+					return true
+				}
+				if start, ok := slogKVFuncs[name]; ok && len(node.Args) > start {
+					scanKVArgs(node.Args, start)
+					return true
+				}
+				return true
+			}
+
+			// 3. *log/slog.Logger / log/slog.Logger methods (resolved by type regardless of receiver name)
+			if recvType := receiverType(sel, info); recvType != nil {
+				if isNamedType(recvType, slogImportPath, "Logger") {
+					if name == "WithGroup" && len(node.Args) >= 1 {
+						checkKey(node.Args[0])
+						return true
+					}
+					if start, ok := slogKVFuncs[name]; ok && len(node.Args) > start {
+						scanKVArgs(node.Args, start)
+						return true
+					}
+					return true
 				}
 
-				// 3. Structured logger calls (Debug/Info/Warn/Error/*Context/Log/With)
-				if startIdx, isLog := structuredLogFuncs[name]; isLog && len(node.Args) > startIdx && looksLikeLogger(sel.X, imports.slogAliases, loggers) {
-					scanKVArgs(node.Args, startIdx, consts)
+				// 4. *log/slog.Record / log/slog.Record methods (Record.Add)
+				if isNamedType(recvType, slogImportPath, "Record") {
+					if name == "Add" && len(node.Args) > 0 {
+						scanKVArgs(node.Args, 0)
+					}
+					return true
+				}
+
+				// 5. Custom product logger wrapper types (e.g., *internal/logging.Logger)
+				if isCustomLoggerWrapper(recvType) {
+					if start, ok := wrapperKVFuncs[name]; ok && len(node.Args) > start {
+						scanKVArgs(node.Args, start)
+					}
+					return true
 				}
 			}
 		}
+		return true
+	})
 
-		ast.Inspect(n, func(child ast.Node) bool {
-			if child == nil || child == n {
-				return true
-			}
-			walk(child, consts, loggers)
-			return false
-		})
-	}
-
-	walk(file, pkgConsts, make(map[string]bool))
 	return out
 }
 
-func collectParamLoggers(ft *ast.FuncType, slogAliases map[string]bool, loggers map[string]bool) {
-	if ft == nil || ft.Params == nil {
-		return
+func evalTypedString(expr ast.Expr, info *types.Info) (string, bool) {
+	if tv, ok := info.Types[expr]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
+		return constant.StringVal(tv.Value), true
 	}
-	for _, field := range ft.Params.List {
-		if isSlogLoggerType(field.Type, slogAliases) {
-			for _, name := range field.Names {
-				if name.Name != "_" {
-					loggers[name.Name] = true
-				}
-			}
+	if lit, ok := expr.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+		v, err := strconv.Unquote(lit.Value)
+		if err == nil {
+			return v, true
 		}
-	}
-}
-
-func isSlogLoggerType(expr ast.Expr, slogAliases map[string]bool) bool {
-	if star, ok := expr.(*ast.StarExpr); ok {
-		expr = star.X
-	}
-	sel, ok := expr.(*ast.SelectorExpr)
-	return ok && sel.Sel.Name == "Logger" && isAlias(sel.X, slogAliases)
-}
-
-func isSlogAttrExpr(expr ast.Expr, slogAliases map[string]bool) bool {
-	switch e := expr.(type) {
-	case *ast.CallExpr:
-		sel, ok := e.Fun.(*ast.SelectorExpr)
-		return ok && attrConstructors[sel.Sel.Name] && isAlias(sel.X, slogAliases)
-	case *ast.CompositeLit:
-		sel, ok := e.Type.(*ast.SelectorExpr)
-		return ok && sel.Sel.Name == "Attr" && isAlias(sel.X, slogAliases)
-	}
-	return false
-}
-
-func shadowFieldList(fl *ast.FieldList, consts map[string]string) {
-	if fl == nil {
-		return
-	}
-	for _, field := range fl.List {
-		for _, name := range field.Names {
-			delete(consts, name.Name)
-		}
-	}
-}
-
-func shadowFuncType(ft *ast.FuncType, consts map[string]string) {
-	if ft == nil {
-		return
-	}
-	shadowFieldList(ft.Params, consts)
-	shadowFieldList(ft.Results, consts)
-}
-
-func shadowVarSpecs(gd *ast.GenDecl, consts map[string]string) {
-	for _, spec := range gd.Specs {
-		vs, ok := spec.(*ast.ValueSpec)
-		if !ok {
-			continue
-		}
-		for _, name := range vs.Names {
-			delete(consts, name.Name)
-		}
-	}
-}
-
-func shadowExpr(expr ast.Expr, consts map[string]string) {
-	if id, ok := expr.(*ast.Ident); ok {
-		delete(consts, id.Name)
-	}
-}
-
-func applyStmtBindings(stmt ast.Stmt, consts map[string]string, loggers map[string]bool, slogAliases map[string]bool) {
-	switch s := stmt.(type) {
-	case *ast.DeclStmt:
-		if gd, ok := s.Decl.(*ast.GenDecl); ok {
-			switch gd.Tok {
-			case token.CONST:
-				collectConstSpecs(gd, consts)
-			case token.VAR:
-				shadowVarSpecs(gd, consts)
-			}
-		}
-	case *ast.AssignStmt:
-		if s.Tok == token.DEFINE {
-			for _, lhs := range s.Lhs {
-				shadowExpr(lhs, consts)
-			}
-		}
-		for i, lhs := range s.Lhs {
-			id, ok := lhs.(*ast.Ident)
-			if !ok || id.Name == "_" || i >= len(s.Rhs) {
-				continue
-			}
-			if looksLikeLogger(s.Rhs[i], slogAliases, loggers) {
-				loggers[id.Name] = true
-			}
-		}
-	}
-}
-
-func evalStringExpr(expr ast.Expr, consts map[string]string) (string, bool) {
-	switch e := expr.(type) {
-	case *ast.BasicLit:
-		if e.Kind != token.STRING {
-			return "", false
-		}
-		v, err := strconv.Unquote(e.Value)
-		if err != nil {
-			return "", false
-		}
-		return v, true
-	case *ast.Ident:
-		v, ok := consts[e.Name]
-		return v, ok
-	case *ast.ParenExpr:
-		return evalStringExpr(e.X, consts)
-	case *ast.BinaryExpr:
-		if e.Op != token.ADD {
-			return "", false
-		}
-		l, lok := evalStringExpr(e.X, consts)
-		r, rok := evalStringExpr(e.Y, consts)
-		if !lok || !rok {
-			return "", false
-		}
-		return l + r, true
 	}
 	return "", false
 }
 
-func isAlias(expr ast.Expr, aliases map[string]bool) bool {
-	id, ok := expr.(*ast.Ident)
-	return ok && aliases[id.Name]
-}
-
-func isLoggingName(expr ast.Expr) bool {
-	id, ok := expr.(*ast.Ident)
-	return ok && (id.Name == "logging" || id.Name == "kylog")
-}
-
-// looksLikeLogger filters out unrelated methods named Info/Error/Warn/Debug/With/Log on
-// non-logger receivers while catching slog (including aliases), logger, log, lg,
-// tracked logger parameters/locals, and selector/call chains ending in them.
-func looksLikeLogger(expr ast.Expr, slogAliases map[string]bool, loggers map[string]bool) bool {
-	switch x := expr.(type) {
-	case *ast.Ident:
-		return loggers[x.Name] || slogAliases[x.Name] || isLoggerName(x.Name)
-	case *ast.SelectorExpr:
-		return isLoggerName(x.Sel.Name)
-	case *ast.CallExpr:
-		if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
-			switch sel.Sel.Name {
-			case "Default", "With", "WithGroup", "Logger", "New":
-				return looksLikeLogger(sel.X, slogAliases, loggers) || isAlias(sel.X, slogAliases) || isLoggerName(sel.Sel.Name)
+func isStringArg(expr ast.Expr, info *types.Info) bool {
+	if tv, ok := info.Types[expr]; ok {
+		if tv.Value != nil && tv.Value.Kind() == constant.String {
+			return true
+		}
+		if tv.Type != nil {
+			if basic, ok := tv.Type.Underlying().(*types.Basic); ok && (basic.Info()&types.IsString != 0) {
+				return true
 			}
 		}
+	}
+	if lit, ok := expr.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+		return true
 	}
 	return false
 }
 
-func isLoggerName(name string) bool {
-	lower := strings.ToLower(name)
-	return lower == "slog" || lower == "log" || lower == "lg" || strings.Contains(lower, "log")
+func isSlogAttrArg(expr ast.Expr, info *types.Info, slogAliases map[string]bool) bool {
+	if t := info.TypeOf(expr); isSlogAttrType(t) {
+		return true
+	}
+	switch e := expr.(type) {
+	case *ast.CallExpr:
+		if sel, ok := e.Fun.(*ast.SelectorExpr); ok {
+			return slogAttrConstructors[sel.Sel.Name] && isSlogPkgCall(sel, info, slogAliases)
+		}
+	case *ast.CompositeLit:
+		return isSlogAttrCompositeAST(e, slogAliases)
+	}
+	return false
+}
+
+func isSlogAttrCompositeAST(lit *ast.CompositeLit, slogAliases map[string]bool) bool {
+	sel, ok := lit.Type.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Attr" {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && slogAliases[id.Name]
+}
+
+func isSlogAttrType(t types.Type) bool {
+	return isNamedType(t, slogImportPath, "Attr")
+}
+
+func isNamedType(t types.Type, pkgPath, typeName string) bool {
+	if t == nil {
+		return false
+	}
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = ptr.Elem()
+	}
+	named, ok := types.Unalias(t).(*types.Named)
+	if !ok {
+		return false
+	}
+	obj := named.Obj()
+	return obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == pkgPath && obj.Name() == typeName
+}
+
+func receiverType(sel *ast.SelectorExpr, info *types.Info) types.Type {
+	if s, ok := info.Selections[sel]; ok && s != nil {
+		return s.Recv()
+	}
+	return info.TypeOf(sel.X)
+}
+
+func isSlogPkgCall(sel *ast.SelectorExpr, info *types.Info, slogAliases map[string]bool) bool {
+	if id, ok := sel.X.(*ast.Ident); ok {
+		if pkgName, ok := info.Uses[id].(*types.PkgName); ok {
+			return pkgName.Imported().Path() == slogImportPath
+		}
+		return slogAliases[id.Name]
+	}
+	return false
+}
+
+func isLoggingCall(sel *ast.SelectorExpr, info *types.Info, loggingAliases map[string]bool) bool {
+	if id, ok := sel.X.(*ast.Ident); ok {
+		if pkgName, ok := info.Uses[id].(*types.PkgName); ok {
+			return pkgName.Imported().Path() == loggingImportPath
+		}
+		return loggingAliases[id.Name]
+	}
+	return false
+}
+
+func isCustomLoggerWrapper(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = ptr.Elem()
+	}
+	named, ok := types.Unalias(t).(*types.Named)
+	if !ok {
+		return false
+	}
+	obj := named.Obj()
+	if obj == nil {
+		return false
+	}
+	// Do not confuse an unrelated client type with a logger wrapper.
+	return strings.Contains(strings.ToLower(obj.Name()), "logger")
 }
