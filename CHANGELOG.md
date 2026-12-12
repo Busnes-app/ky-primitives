@@ -13,39 +13,47 @@ Keep unpublished changes separate from tagged releases.
 
 ## Unreleased source changes
 
-- Root: new `iphash` package provides an ephemeral 24-hour-rotating in-memory keyed IP
+### offsite/v0.3.1 — pending
+
+- Refresh AWS SDK Go v2 to `v1.49.0`, SFTP to `v1.13.13`, `golang.org/x/crypto` to `v0.60.0`, `golang.org/x/net` to `v0.64.0` (`GO-2026-7051`), and their Smithy dependencies. Public APIs and backup formats remain unchanged; no configuration or data migration is required. This patch version is planned against the last `offsite/v0.3.0` tag and is not yet published. SFTP `v1.13.13` includes the upstream fix for [GHSA-2cq8-f6vp-3rjq](https://github.com/pkg/sftp/security/advisories/GHSA-2cq8-f6vp-3rjq), an authenticated-client crash in its RequestServer. The production offsite adapter uses only the SFTP client API; the server API appears in test fixtures.
+
+## Root module
+
+### [v0.14.0 — 2026-12-11](https://github.com/Busnes-app/ky-primitives/tree/v0.14.0)
+
+Based on `v0.13.1`. Adds ephemeral keyed IP hashing (`iphash`) and IP-privacy logging defaults, the `keyringhandoff` package and cross-language transcript vectors, `kt.SafetyNumber`, `suitedir` storage-pool and per-member send entitlements, and refreshes root dependencies (`golang.org/x/crypto` `v0.60.0`, `golang.org/x/net` `v0.64.0` for `GO-2026-7051`). The nested `offsite` module remains on its separate version stream (`offsite/v0.3.0`).
+
+- Root (minor): new `iphash` package provides an ephemeral 24-hour-rotating in-memory keyed IP
   hasher (`Hash`, `HashBucket` for IPv6 `/64` grouping, `Rotate`, `Close`) with a
   cancellable background timer that rotates and zeroes keys even when idle, returning
   `iph_...` tokens so services never log or persist raw client IPs. `logging` removes
   `RemoteIP`, `UserAgent` and `QName` from the default shared vocabulary (breaking only if
   a caller imported those unused fields; no suite consumer used them) and adds
-  `logging.IPHash`.
-- Root: `suitedir.Client.StoragePool` reads the user's org storage pool (KyIdentity
+  `logging.IPHash`. No data migration is required.
+- Root (minor): `suitedir.Client.StoragePool` reads the user's org storage pool (KyIdentity
   `GET /api/suite/storage?sub=`) for the shared account-footer meter; `ErrNoPool` is its 404
   (single-tenant or nothing to show). Additive; no migration.
-- Root: new `keyringhandoff` package: `ValidatePublicKey` (canonical X-Wing `keyring_pk` only),
-  `WithKeyringPK` (authorize URL option) and the `Binding` record. Additive; no migration.
-- Root: `suitedir.Org` decodes optional per-member send entitlements from the org feed.
+- Root (minor): new `keyringhandoff` package: `ValidatePublicKey` (canonical X-Wing `keyring_pk`
+  only), `WithKeyringPK` (authorize URL option), `Binding`, and canonical transcript encoding
+  (`MarshalTranscript`, `HandoffTranscript`) with cross-language vectors in
+  `keyringhandoff/testdata/vectors.json`. Additive; no migration.
+- Root (minor): `suitedir.Org` decodes optional per-member send entitlements from the org feed.
   Both fields stay zero when the producer omits them. No data migration is required.
-- Root: `kt.SafetyNumber` adds the shared v1 safety number (`ky-kt/safety-number/v1`) for
+- Root (minor): `kt.SafetyNumber` adds the shared v1 safety number (`ky-kt/safety-number/v1`) for
   KyMessages, KyNotes and KyDrive, its 60-digit display, its offline QR text and the
   `ktSafetyNumber`/`ktVerifySafetyQR` browser exports. Frozen vectors:
   `kt/testdata/safety-number.json`. Existing fingerprints and formats are unchanged.
+- Root (deps): bumps `golang.org/x/net` to `v0.64.0` (fixes `GO-2026-7051`) and
+  `golang.org/x/crypto` to `v0.60.0`. No API or format changes; no migration required.
 
-### offsite/v0.3.1 — pending
+### [v0.13.1 — 2026-11-30](https://github.com/Busnes-app/ky-primitives/tree/v0.13.1)
 
-- Refresh AWS SDK Go v2 to `v1.48.2`, SFTP to `v1.13.13`, and their Smithy and x/net dependencies. Public APIs and backup formats remain unchanged; no configuration or data migration is required. This patch version is planned against the last `offsite/v0.3.0` tag and is not yet published. SFTP `v1.13.13` includes the upstream fix for [GHSA-2cq8-f6vp-3rjq](https://github.com/pkg/sftp/security/advisories/GHSA-2cq8-f6vp-3rjq), an authenticated-client crash in its RequestServer. The production offsite adapter uses only the SFTP client API; the server API appears in test fixtures.
-
-### v0.13.1 (planned)
-
-Adds [`ssoroute`](docs/IDENTITY.md#ssoroute) for email-first browser sign-in,
-exact IDNA domain matching, validated local return paths, short-lived redirect
+Based on `v0.13.0`. Adds [`ssoroute`](docs/IDENTITY.md#ssoroute) for email-first browser
+sign-in, exact IDNA domain matching, validated local return paths, short-lived redirect
 markers, and encoded OIDC login hints. The root module adds `golang.org/x/net`
 `v0.63.0` and transitive `golang.org/x/text` `v0.44.0` for this package only.
 Existing calls and stored formats do not change. No migration is required;
 apps opt in to the helpers.
-
-## Root module
 
 ### [v0.13.0 — 2026-11-29](https://github.com/Busnes-app/ky-primitives/tree/v0.13.0)
 
