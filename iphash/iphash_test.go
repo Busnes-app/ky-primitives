@@ -15,6 +15,7 @@ func TestHashCanonicalAndStableWithinWindow(t *testing.T) {
 		Rotation: DefaultRotation,
 		Now:      func() time.Time { return now },
 	})
+	defer h.Close()
 
 	v4 := h.Hash("203.0.113.42")
 	if !tokenPattern.MatchString(v4) {
@@ -58,6 +59,7 @@ func TestHashCanonicalAndStableWithinWindow(t *testing.T) {
 
 func TestHashRejectsInvalidInputs(t *testing.T) {
 	h := New()
+	defer h.Close()
 	for _, bad := range []string{
 		"",
 		"   ",
@@ -78,6 +80,7 @@ func TestHashRejectsInvalidInputs(t *testing.T) {
 
 func TestHashBucketGroupsIPv6Slash64AndSeparatesDomain(t *testing.T) {
 	h := New()
+	defer h.Close()
 
 	// Two addresses in the same /64 must share a bucket hash.
 	a := h.HashBucket("2001:db8:abcd:1234::1")
@@ -114,6 +117,7 @@ func TestRotationAfter24HoursAndManualRotate(t *testing.T) {
 		return now
 	}
 	h := NewWithConfig(Config{Rotation: DefaultRotation, Now: clock})
+	defer h.Close()
 
 	before := h.Hash("203.0.113.10")
 
@@ -150,9 +154,139 @@ func TestRotationAfter24HoursAndManualRotate(t *testing.T) {
 	}
 }
 
+type fakeScheduledTimer struct {
+	delay   time.Duration
+	fn      func()
+	stopped bool
+}
+
+func TestIdleRotationWithoutTrafficAndCloseZeroesKey(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+
+	var timers []*fakeScheduledTimer
+	fakeAfter := func(d time.Duration, fn func()) func() bool {
+		mu.Lock()
+		ft := &fakeScheduledTimer{delay: d, fn: fn}
+		timers = append(timers, ft)
+		mu.Unlock()
+		return func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			wasActive := !ft.stopped
+			ft.stopped = true
+			return wasActive
+		}
+	}
+
+	h := newWithAfterFunc(Config{Rotation: DefaultRotation, Now: clock}, fakeAfter)
+
+	h.mu.RLock()
+	initialKey := h.key
+	h.mu.RUnlock()
+
+	mu.Lock()
+	if len(timers) != 1 || timers[0].delay != DefaultRotation {
+		mu.Unlock()
+		t.Fatalf("scheduled timers = %d, want 1 with delay %v", len(timers), DefaultRotation)
+	}
+	firstTimer := timers[0]
+	now = now.Add(DefaultRotation)
+	mu.Unlock()
+
+	// Fire the scheduled timer without calling Hash or HashBucket.
+	firstTimer.fn()
+
+	h.mu.RLock()
+	rotatedKey := h.key
+	h.mu.RUnlock()
+	if rotatedKey == initialKey {
+		t.Fatal("idle hasher retained expired key after rotation timer fired")
+	}
+
+	mu.Lock()
+	if len(timers) != 2 || timers[1].delay != DefaultRotation {
+		mu.Unlock()
+		t.Fatalf("scheduled timers after idle rotation = %d, want 2", len(timers))
+	}
+	secondTimer := timers[1]
+	mu.Unlock()
+
+	// Stale first timer firing late must not rotate again.
+	firstTimer.fn()
+	h.mu.RLock()
+	afterStale := h.key
+	h.mu.RUnlock()
+	if afterStale != rotatedKey {
+		t.Fatal("stale timer callback unexpectedly rotated current key")
+	}
+
+	// Close stops the active timer, zeroes the key, and blocks further hashing/rotation.
+	h.Close()
+	h.Close() // idempotent
+
+	mu.Lock()
+	secondStopped := secondTimer.stopped
+	mu.Unlock()
+	if !secondStopped {
+		t.Fatal("Close did not cancel the active rotation timer")
+	}
+
+	h.mu.RLock()
+	zeroKey := h.key
+	h.mu.RUnlock()
+	if zeroKey != ([keyBytes]byte{}) {
+		t.Fatal("Close did not zero stored key")
+	}
+
+	// A racing timer callback arriving after Close must remain a no-op and keep key zeroed.
+	secondTimer.fn()
+	h.Rotate()
+	h.mu.RLock()
+	stillZero := h.key
+	h.mu.RUnlock()
+	if stillZero != ([keyBytes]byte{}) {
+		t.Fatal("post-Close timer or Rotate repopulated key")
+	}
+	if got := h.Hash("203.0.113.10"); got != "" {
+		t.Fatalf("Hash after Close = %q, want empty", got)
+	}
+	if got := h.HashBucket("203.0.113.10"); got != "" {
+		t.Fatalf("HashBucket after Close = %q, want empty", got)
+	}
+}
+
+func TestRealTimerRotatesIdleHasher(t *testing.T) {
+	h := NewWithConfig(Config{Rotation: 15 * time.Millisecond})
+	defer h.Close()
+
+	h.mu.RLock()
+	initial := h.key
+	h.mu.RUnlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.mu.RLock()
+		cur := h.key
+		h.mu.RUnlock()
+		if cur != initial {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("real rotation timer did not replace idle key within deadline")
+}
+
 func TestSeparateHashersHaveIndependentKeys(t *testing.T) {
 	h1 := New()
+	defer h1.Close()
 	h2 := New()
+	defer h2.Close()
 	if h1.Hash("203.0.113.5") == h2.Hash("203.0.113.5") {
 		t.Fatal("two independent Hashers produced the same hash")
 	}
@@ -160,6 +294,7 @@ func TestSeparateHashersHaveIndependentKeys(t *testing.T) {
 
 func TestConcurrentHashAndRotate(t *testing.T) {
 	h := New()
+	defer h.Close()
 	var wg sync.WaitGroup
 	for i := range 8 {
 		wg.Add(1)

@@ -14,10 +14,12 @@ Keep unpublished changes separate from tagged releases.
 ## Unreleased source changes
 
 - Root: new `iphash` package provides an ephemeral 24-hour-rotating in-memory keyed IP
-  hasher (`Hash`, `HashBucket` for IPv6 `/64` grouping, `Rotate`) returning `iph_...` tokens
-  so services never log or persist raw client IPs. `logging` removes `RemoteIP`, `UserAgent`
-  and `QName` from the default shared vocabulary (breaking only if a caller imported those
-  unused fields; no suite consumer used them) and adds `logging.IPHash`.
+  hasher (`Hash`, `HashBucket` for IPv6 `/64` grouping, `Rotate`, `Close`) with a
+  cancellable background timer that rotates and zeroes keys even when idle, returning
+  `iph_...` tokens so services never log or persist raw client IPs. `logging` removes
+  `RemoteIP`, `UserAgent` and `QName` from the default shared vocabulary (breaking only if
+  a caller imported those unused fields; no suite consumer used them) and adds
+  `logging.IPHash`.
 - Root: `suitedir.Client.StoragePool` reads the user's org storage pool (KyIdentity
   `GET /api/suite/storage?sub=`) for the shared account-footer meter; `ErrNoPool` is its 404
   (single-tenant or nothing to show). Additive; no migration.
