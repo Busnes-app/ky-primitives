@@ -26,8 +26,7 @@ Shared security primitives for the Ky suite. Package contracts and usage live in
 - `iphash` holds its 32-byte HMAC-SHA256 key in memory only, rotates it automatically
   every 24 hours (zeroing the old key), canonicalizes IPv4/IPv6/host:port inputs, and
   returns `""` for invalid inputs. `logging` excludes raw `remote_ip`, `user_agent` and
-  `qname` from the default vocabulary in favor of `logging.IPHash`, and `logging/privacylint`
-  provides the shared CI AST guard against PII/raw-IP/credential log keys.
+  `qname` from the default vocabulary in favor of `logging.IPHash`.
 - Dependency-only changes count as releases in the module they affect. Choose the
   version against that module's last tag, include its release notes, and report the
   published tag before describing the update as released.
