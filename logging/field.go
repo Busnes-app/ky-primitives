@@ -168,8 +168,10 @@ func DeclareTime(name string) func(time.Time) Field {
 
 // The shared vocabulary. The first nineteen are kynotes-server's allowlist, which is the
 // only field allowlist in the suite and was chosen against a real product; the rest are
-// what the other eight log today. Two of kynotes' keys are absent because they are
-// reserved here: event comes from the event constant and request_id from the context.
+// privacy-safe operational fields shared across products. Two of kynotes' keys are absent
+// because they are reserved here: event comes from the event constant and request_id from
+// the context. Raw client IPs, User-Agents, and DNS query names are intentionally excluded;
+// use IPHash with ky-primitives/iphash when short-term IP correlation is needed.
 var (
 	Route        = DeclareString("route")
 	Method       = DeclareString("method")
@@ -192,15 +194,13 @@ var (
 	ErrorKind    = DeclareString("error_kind")
 
 	ErrorText  = DeclareString("error_text")
-	RemoteIP   = DeclareString("remote_ip")
-	UserAgent  = DeclareString("user_agent")
+	IPHash     = DeclareString("ip_hash")
 	Action     = DeclareString("action")
 	TargetID   = DeclareString("target_id")
 	ActorID    = DeclareString("actor_id")
 	CapsuleID  = DeclareString("capsule_id")
 	ShareIndex = DeclareInt("share_index")
 	Zone       = DeclareString("zone")
-	QName      = DeclareString("qname")
 )
 
 // Err reports what kind of error occurred without its message.

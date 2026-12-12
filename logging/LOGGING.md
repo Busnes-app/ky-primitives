@@ -24,7 +24,10 @@ covers.
 ## What must never be logged
 
 Key material, share values, password hashes, session tokens, recovery codes, capsule
-keys, and the plaintext of anything a user stored. The vocabulary is the enforcement: none
+keys, raw client IP addresses, User-Agent strings, PII (emails, usernames, display names),
+and the plaintext of anything a user stored. When short-term IP correlation is needed on
+failure or security events, emit `logging.IPHash` produced by `ky-primitives/iphash`
+(24-hour rotating in-memory keyed hash). The vocabulary is the enforcement: none
 of these has a declared key, so there is no key a caller can pass one of these under by
 name. That does not close every channel:
 

@@ -130,6 +130,21 @@ func TestReservedKeysAreNotDeclared(t *testing.T) {
 	}
 }
 
+func TestPrivacyKeysExcludedAndIPHashDeclared(t *testing.T) {
+	for _, excluded := range []string{"remote_ip", "user_agent", "qname"} {
+		if isDeclared(excluded) {
+			t.Errorf("%q must not be declared in the default vocabulary", excluded)
+		}
+	}
+	if !isDeclared("ip_hash") {
+		t.Error("ip_hash must be declared in the default vocabulary")
+	}
+	f := IPHash("iph_0123456789abcdef")
+	if f.key != "ip_hash" || f.val.v.String() != "iph_0123456789abcdef" {
+		t.Errorf("IPHash field = (%q, %q)", f.key, f.val.v.String())
+	}
+}
+
 func TestErrDropsTheWrappingAndKeepsTheKind(t *testing.T) {
 	// Wrapping is where paths, queries and tokens get added; the leaf is a
 	// sentinel with constant text.
