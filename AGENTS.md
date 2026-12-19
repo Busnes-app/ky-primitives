@@ -13,6 +13,10 @@ Shared security primitives for the Ky suite. Package contracts and usage live in
 - `docs/STRONG-CRYPTO.md` owns the library's supported key/TLS configuration.
   Preserve ordinary TLS trust/hostname verification and the existing application
   formats; do not replace those with a pin-only verifier or claim FIPS certification.
+- `password.DummyHash` mints through the derivation budget, returns `ErrBusy` when shed,
+  keeps only a successful mint and verifies false for every input. `DummyVerify` is
+  deprecated (it cannot report a shed check) and kept working; new callers verify against
+  `DummyHash` instead.
 - `totp.Code` and `totp.Validate` refuse decoded secrets below 16 bytes; generated
   secrets stay 20 bytes. Callers preserve weak legacy records and require issuer
   re-enrolment rather than rewriting or dropping them.
