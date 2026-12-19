@@ -302,8 +302,92 @@ func dummyHash() string {
 // still the right answer to overload — just do not describe this as constant time. The
 // first call in a process additionally mints the dummy hash, so it costs roughly two
 // derivations rather than one; every call after that costs one.
+//
+// Deprecated: DummyVerify cannot report a shed check, so a caller cannot answer it the way
+// it answers a shed Verify. Verify against DummyHash instead, through the same code path as
+// a real stored hash, and handle ErrBusy from either call:
+//
+//	stored, err := password.DummyHash()
+//	if err == nil {
+//		_, err = password.Verify(plaintext, stored)
+//	}
+//	if errors.Is(err, password.ErrBusy) { /* 503, not a failed attempt */ }
+//
+// DummyVerify keeps working for existing callers.
 func DummyVerify() {
 	_, _ = Verify(dummyPlaintext, dummyHash())
+}
+
+// dummyHashCall is one DummyHash mint in flight. Callers that arrive while it runs wait for
+// it and share its result, success or ErrBusy, rather than each queueing a mint of its own.
+type dummyHashCall struct {
+	done chan struct{}
+	hash string
+	err  error
+}
+
+// dummyHashState memoises DummyHash. Only a successful mint is kept: a mint the budget sheds
+// leaves hash empty, so the next call after that mint finishes tries again.
+var dummyHashState struct {
+	mu      sync.Mutex
+	hash    string
+	minting *dummyHashCall
+}
+
+// errDummyMintPanicked is what callers sharing a mint see if that mint panicked.
+var errDummyMintPanicked = errors.New("password: dummy hash mint panicked")
+
+// DummyHash returns a process-wide hash for reject paths that have no stored hash to check,
+// such as an unknown or password-less account name. Pass it to Verify, through the same
+// code path as a real stored hash, so the reject costs one derivation at the current
+// parameters and sheds under load exactly as a real check does:
+//
+//	known := user != nil && user.PasswordHash != ""
+//	stored, err := "", error(nil)
+//	if known {
+//		stored = user.PasswordHash
+//	} else if stored, err = password.DummyHash(); err != nil {
+//		return err // ErrBusy: answer 503, not a failed attempt
+//	}
+//	ok, err := password.Verify(plaintext, stored) // ErrBusy here too
+//	ok = ok && known
+//
+// The hash is made with Hash's parameters (DefaultParams) from a random plaintext that is
+// never kept, so it verifies false for every input. It is made on first use and then
+// reused; it is safe for concurrent use.
+//
+// Making it is a derivation, and it goes through the same budget as Hash and Verify: when
+// the budget is full DummyHash returns ErrBusy and keeps nothing, and a later call tries
+// again. Callers that arrive while a mint is running wait for that mint and share its
+// result. The first successful call costs one extra derivation; every later call is free.
+func DummyHash() (string, error) {
+	s := &dummyHashState
+	s.mu.Lock()
+	if h := s.hash; h != "" {
+		s.mu.Unlock()
+		return h, nil
+	}
+	if c := s.minting; c != nil {
+		s.mu.Unlock()
+		<-c.done
+		return c.hash, c.err
+	}
+	c := &dummyHashCall{done: make(chan struct{}), err: errDummyMintPanicked}
+	s.minting = c
+	s.mu.Unlock()
+
+	// Release waiters even if the mint panics; only a successful mint is kept.
+	defer func() {
+		s.mu.Lock()
+		if c.err == nil {
+			s.hash = c.hash
+		}
+		s.minting = nil
+		s.mu.Unlock()
+		close(c.done)
+	}()
+	c.hash, c.err = Hash(rand.Text())
+	return c.hash, c.err
 }
 
 // HashWith derives a PHC-encoded Argon2id hash at the given parameters.

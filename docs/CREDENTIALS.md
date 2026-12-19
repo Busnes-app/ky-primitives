@@ -65,14 +65,24 @@ reads the fields it is asked for and ignores the rest, so `p=4TRAILINGGARBAGE`, 
 `HashWith` mints at chosen `Params` — `{Memory, Time, Threads}`, bounded to the same band
 `Verify` accepts — for a test suite that cannot afford 64 MiB per derivation. `Hash` is the
 suite's answer, calling `HashWith` at `DefaultParams()`, and what production code calls.
-`DummyVerify` spends a verification's cost on a reject path that never reached one, so a
-missing account does not answer faster than a wrong password — though `ErrBusy` returns
-without deriving, so under load that leak reopens.
+`DummyHash` gives a reject path with no stored hash to check (an unknown or password-less
+name) a hash to pass to `Verify`, so it costs one derivation at `Hash`'s parameters and sheds
+under load exactly as a real check does: a caller sees `ErrBusy` from either and answers both
+the same way. The hash is made once per process from a random plaintext that is never kept,
+so it verifies false for every input. Making it goes through the derivation budget: when the
+budget is full `DummyHash` returns `ErrBusy` and keeps nothing, and the next call tries again;
+callers arriving during a mint share its result. Verify through the same code path (or test
+hook) as a real stored hash.
+
+`DummyVerify` is deprecated and kept for compatibility. It spends a verification's cost and
+reports nothing, so it cannot report a shed check: `ErrBusy` returns without deriving, and
+the caller cannot tell that from a completed check.
 
 ```go
 encoded, err := password.Hash(plaintext)        // "$argon2id$v=19$m=65536,t=3,p=4$..."
 ok, err := password.Verify(plaintext, encoded)  // ErrMalformed, never a silent default
 stale, err := password.NeedsRehash(encoded)     // upgrade on next successful login
+dummy, err := password.DummyHash()              // no stored hash: Verify against this; ErrBusy when shed
 fast, err := password.HashWith(plaintext, password.Params{Memory: 8 * 1024, Time: 1, Threads: 1}) // tests only
 ```
 

@@ -121,8 +121,10 @@ receiving product (see [AGENTS.md](../AGENTS.md)).
   MinIO. SigV4 does not send the secret key, but objects and signed requests then travel
   unencrypted, and a network attacker can drop or replay them. Products send encrypted
   capsules, and should not configure a plain-HTTP endpoint across an untrusted network.
-- **`DummyVerify` does not hide account existence under load**: `ErrBusy` returns without
-  deriving ([CREDENTIALS.md](CREDENTIALS.md#password)).
+- **A shed check returns without deriving**: `ErrBusy` costs less than a derivation. Callers
+  verifying against `password.DummyHash` see `ErrBusy` on known and unknown names alike and can
+  answer both the same way; the deprecated `DummyVerify` reports nothing, so its callers cannot
+  ([CREDENTIALS.md](CREDENTIALS.md#password)).
 - **Replay protection for back-channel logout is the receiving product's job**; `oidcverify`
   only verifies.
 - No independent security audit has been done.
