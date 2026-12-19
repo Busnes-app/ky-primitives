@@ -73,6 +73,9 @@ so it verifies false for every input. Making it goes through the derivation budg
 budget is full `DummyHash` returns `ErrBusy` and keeps nothing, and the next call tries again;
 callers arriving during a mint share its result. Verify through the same code path (or test
 hook) as a real stored hash.
+A server calls `DummyHash` once at startup, before it accepts sign-ins, and retries on
+`ErrBusy`, so no request pays for the mint; otherwise the first reject after start costs two
+derivations where a known account costs one.
 
 `DummyVerify` is deprecated and kept for compatibility. It spends a verification's cost and
 reports nothing, so it cannot report a shed check: `ErrBusy` returns without deriving, and

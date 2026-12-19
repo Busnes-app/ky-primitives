@@ -22,7 +22,8 @@ Based on `v0.14.0`. Planned as the next root-module minor version; not yet tagge
   to check. Callers pass it to `Verify` through the same code path as a real stored hash, so
   the check costs one derivation and sheds the same way. Making it uses the derivation budget
   and returns `ErrBusy` when the budget is full; a shed mint is not kept, and concurrent
-  callers share one mint. It verifies false for every input. Additive.
+  callers share one mint. It verifies false for every input. Call it once at startup, before
+  accepting sign-ins, so no request pays for the mint. Additive.
 - Root (deprecation): `password.DummyVerify` is deprecated because it cannot report a shed
   check. It keeps working. To migrate, replace `DummyVerify()` with
   `stored, err := password.DummyHash()` followed by `password.Verify(plaintext, stored)`, and

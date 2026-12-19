@@ -360,6 +360,10 @@ var errDummyMintPanicked = errors.New("password: dummy hash mint panicked")
 // the budget is full DummyHash returns ErrBusy and keeps nothing, and a later call tries
 // again. Callers that arrive while a mint is running wait for that mint and share its
 // result. The first successful call costs one extra derivation; every later call is free.
+//
+// A server should call DummyHash once at startup, before it accepts sign-ins, and retry
+// on ErrBusy, so that no request pays for the mint. Otherwise the first reject after
+// start costs two derivations where a known account costs one.
 func DummyHash() (string, error) {
 	s := &dummyHashState
 	s.mu.Lock()
