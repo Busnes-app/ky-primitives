@@ -51,6 +51,7 @@ Each package's contract, the flaws it replaced and the tests that pin it are in 
 | [`oidcverify`](docs/IDENTITY.md#oidcverify) | Verifies ML-DSA-65 (RFC 9964 AKP JWK) and RS256 tokens KySignOn issues against its JWKS, plus shared AKP+RSA JWKS strength enforcement, on the standard library. |
 | [`ssoroute`](docs/IDENTITY.md#ssoroute) | Browser sign-in routing by domain, same-origin return paths, automatic-redirect loop protection, and OIDC login hints. |
 | [`keyringhandoff`](docs/IDENTITY.md#keyringhandoff) | Validates the browser's X-Wing `keyring_pk`, adds it to the authorize URL, and defines the single-use sign-in binding for KyIdentity's keyring handoff. |
+| [`keyring1`](docs/IDENTITY.md#keyring1) | Seals and opens the `keyring/1` envelope: an app secret wrapped under the user's KyIdentity keyring subkey, as ky-ui's `keyring.js` does in the browser. |
 | [`scim`](docs/IDENTITY.md#scim) | The SCIM 2.0 client KySignOn provisions accounts with, and the RFC 7643 User type it shares with a server. |
 | [`suitedir`](docs/IDENTITY.md#suitedir) | Asks KyIdentity which suite apps a user may open, which organisation people the calling app can offer, its suite groups (per org or changed across orgs), a paired app's URL and shared syncauth secret, and a multi-tenant install's organisations and erased subjects. |
 | [`s3`](docs/S3.md) | Shared signed HTTPS object/version client; products own storage policy. |

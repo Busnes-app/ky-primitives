@@ -36,6 +36,10 @@ Based on `v0.14.0`. Planned as the next root-module minor version; not yet tagge
 - Root (minor): `kt.SafetyNumber`, `Safety.VerifyQR` and their browser exports accept the app
   label `kypost`. Additive: the v1 format and every existing number stay the same. A release
   before this one refuses a `kypost` label.
+- Root (minor): new `keyring1` package seals and opens the `keyring/1` envelope (HKDF-SHA-256,
+  AES-256-GCM) that ky-ui's `keyring.js` writes in browsers, for native clients. It is bound to
+  app, organisation, user, purpose and key version. Additive; no existing format changes and no
+  migration is required.
 
 ### offsite/v0.3.1 — pending
 

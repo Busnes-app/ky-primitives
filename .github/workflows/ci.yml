@@ -125,6 +125,7 @@ jobs:
   wasm:
     # cmd/pqwasm is the browser build of xwing and hybridsig. Run it under Node against the
     # same vectors the Go tests check; KY_REQUIRE_WASM turns a missing node into a failure.
+    # keyring1 exchanges envelopes with ky-ui's keyring.js under the same Node.
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -137,7 +138,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
-      - run: go test -count=1 -v ./cmd/pqwasm
+      - run: go test -count=1 -v ./cmd/pqwasm ./keyring1
         env:
           KY_REQUIRE_WASM: '1'
 
