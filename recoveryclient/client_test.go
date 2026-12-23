@@ -8,10 +8,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -130,64 +132,83 @@ func TestRemoteMessageIsBounded(t *testing.T) {
 }
 
 // A deposit on a slow uplink takes as long as it takes while bytes keep moving; one that
-// stalls ends after the idle limit with context.DeadlineExceeded (Q6, client half).
+// stalls ends after the idle limit with context.DeadlineExceeded (Q6, client half). Each case
+// runs on synctest's fake clock, so the speed of the machine plays no part.
 func TestDepositBudgetRenewsOnProgressAndEndsAStall(t *testing.T) {
-	old := depositIdle
-	depositIdle = 100 * time.Millisecond
-	t.Cleanup(func() { depositIdle = old })
-
 	container := []byte("a-container-sent-slowly")
-	sum := sha256.Sum256(container)
-	rcpt := Receipt{CapsuleID: "cap-1", Digest: hex.EncodeToString(sum[:]), SizeBytes: int64(len(container)), DepositedAt: time.Now()}
-	slow := NewClientWithTransportForTest(roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.ContentLength != int64(len(container)) {
-			t.Errorf("ContentLength %d, want %d", r.ContentLength, len(container))
+	deposit := func(rt roundTripFunc) (time.Duration, error) {
+		start := time.Now()
+		_, err := NewClientWithTransportForTest(rt, Options{}).Deposit(context.Background(), "https://recovery.example.test", "tok", container)
+		return time.Since(start), err
+	}
+	endsAfter := func(t *testing.T, want time.Duration, rt roundTripFunc) {
+		t.Helper()
+		took, err := deposit(rt)
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrRemote) {
+			t.Errorf("a stalled deposit must end with DeadlineExceeded, got %v", err)
 		}
-		var got []byte
-		b := make([]byte, 1)
-		for {
-			// One byte every 30 ms: the whole upload takes about seven idle limits.
-			time.Sleep(30 * time.Millisecond)
-			if err := r.Context().Err(); err != nil {
-				return nil, err
-			}
-			n, err := r.Body.Read(b)
-			got = append(got, b[:n]...)
-			if err == io.EOF {
-				break
-			}
+		if took != want {
+			t.Errorf("the stall ended after %v, want %v", took, want)
 		}
-		if !bytes.Equal(got, container) {
-			t.Errorf("body %q", got)
-		}
-		return jsonResponse(http.StatusCreated, rcpt), nil
-	}), Options{})
-	if _, err := slow.Deposit(context.Background(), "https://recovery.example.test", "tok", container); err != nil {
-		t.Fatalf("a deposit that keeps moving must complete: %v", err)
 	}
 
-	stalled := NewClientWithTransportForTest(roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		<-r.Context().Done()
-		return nil, r.Context().Err()
-	}), Options{})
-	start := time.Now()
-	_, err := stalled.Deposit(context.Background(), "https://recovery.example.test", "tok", container)
-	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrRemote) {
-		t.Fatalf("a stalled deposit must end with DeadlineExceeded, got %v", err)
-	}
-	if d := time.Since(start); d > 5*time.Second {
-		t.Fatalf("stall took %v to end", d)
-	}
+	t.Run("keeps moving", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sum := sha256.Sum256(container)
+			rcpt := Receipt{CapsuleID: "cap-1", Digest: hex.EncodeToString(sum[:]), SizeBytes: int64(len(container)), DepositedAt: time.Now()}
+			took, err := deposit(func(r *http.Request) (*http.Response, error) {
+				if r.ContentLength != int64(len(container)) {
+					t.Errorf("ContentLength %d, want %d", r.ContentLength, len(container))
+				}
+				var got []byte
+				b := make([]byte, 1)
+				for {
+					// Each byte arrives just inside the idle limit.
+					time.Sleep(depositIdle - time.Second)
+					if err := r.Context().Err(); err != nil {
+						return nil, err
+					}
+					n, err := r.Body.Read(b)
+					got = append(got, b[:n]...)
+					if err == io.EOF {
+						break
+					}
+				}
+				if !bytes.Equal(got, container) {
+					t.Errorf("body %q", got)
+				}
+				return jsonResponse(http.StatusCreated, rcpt), nil
+			})
+			if err != nil {
+				t.Fatalf("a deposit that keeps moving must complete: %v", err)
+			}
+			if took <= depositIdle {
+				t.Fatalf("the upload took %v, which never needed a renewed limit", took)
+			}
+		})
+	})
+
+	t.Run("stalls before the first byte", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			endsAfter(t, depositIdle, func(r *http.Request) (*http.Response, error) {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			})
+		})
+	})
 
 	// KyRecovery takes the whole container, answers, then stalls in the body.
 	for _, status := range []int{http.StatusCreated, http.StatusServiceUnavailable} {
-		quiet := NewClientWithTransportForTest(roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			_, _ = io.ReadAll(r.Body)
-			return &http.Response{StatusCode: status, Body: io.NopCloser(stalledBody{r.Context()})}, nil
-		}), Options{})
-		if _, err := quiet.Deposit(context.Background(), "https://recovery.example.test", "tok", container); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrRemote) {
-			t.Fatalf("status %d, stalled body: want DeadlineExceeded, got %v", status, err)
-		}
+		t.Run(fmt.Sprintf("stalls in the body of a %d", status), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// The limit counts from the last byte, not from the start.
+				endsAfter(t, time.Minute+depositIdle, func(r *http.Request) (*http.Response, error) {
+					time.Sleep(time.Minute)
+					_, _ = io.ReadAll(r.Body)
+					return &http.Response{StatusCode: status, Body: io.NopCloser(stalledBody{r.Context()})}, nil
+				})
+			})
+		})
 	}
 }
 
