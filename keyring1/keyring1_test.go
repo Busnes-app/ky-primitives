@@ -2,6 +2,8 @@ package keyring1
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -184,7 +186,14 @@ func TestContextIsChecked(t *testing.T) {
 		c.Purpose = purpose
 		refused(purpose, c)
 	}
-	for _, v := range []int{-1, 0, MaxKeyVersion + 1, 1<<32 + 258} {
+	versions := []int{-1, 0}
+	// Too large for a header, or for its four bytes. A 32-bit int cannot hold them.
+	for _, v := range []int64{int64(MaxKeyVersion) + 1, 1<<32 + 258} {
+		if int64(int(v)) == v {
+			versions = append(versions, int(v))
+		}
+	}
+	for _, v := range versions {
 		c := testContext
 		c.KeyVersion = v
 		refused("key version", c)
@@ -216,6 +225,9 @@ func TestWrapKeyIsCleared(t *testing.T) {
 	}
 }
 
+// keyringJS is the SHA-256 of the ky-ui file that testdata/README.md names.
+const keyringJS = "b5d30fc0574cf635ea771443d5ab74f570dddfd5a3ae13b3638205bbccf7b986"
+
 // TestKeyringJS runs testdata/keyring.js, ky-ui's own file, in Node: it opens what Go sealed
 // and Go opens what it sealed. KY_KEYRING_JS names another copy to test, such as a newer
 // ky-ui. Without node it skips, unless KY_REQUIRE_WASM=1 (CI's job that installs Node).
@@ -228,12 +240,16 @@ func TestKeyringJS(t *testing.T) {
 		t.Skip("node not on PATH")
 	}
 	path := os.Getenv("KY_KEYRING_JS")
+	pinned := path == ""
 	if path == "" {
 		path = "testdata/keyring.js"
 	}
 	src, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if sum := sha256.Sum256(src); pinned && hex.EncodeToString(sum[:]) != keyringJS {
+		t.Fatalf("testdata/keyring.js is not ky-ui's file any more: SHA-256 %x", sum)
 	}
 	// As .mjs, because no package.json here says that a .js file is a module.
 	module := filepath.Join(t.TempDir(), "keyring.mjs")
@@ -297,8 +313,8 @@ func TestKeyringJS(t *testing.T) {
 	}
 }
 
-// Whatever the bytes and the context, Open must not panic, and only the envelope that was
-// sealed may open, only for its own context.
+// Whatever the bytes and the context, Open must not panic. The pinned envelope opens only for its
+// own context. Anything else that opens must at least be an envelope for the context it opened for.
 func FuzzOpen(f *testing.F) {
 	plaintext := []byte("secret")
 	// Sealed once and kept: every fuzz worker is a process of its own, so an envelope sealed here
@@ -308,6 +324,12 @@ func FuzzOpen(f *testing.F) {
 		f.Fatal(err)
 	}
 	f.Add(env, testContext.App, testContext.OrgID, testContext.UserID, testContext.Purpose, testContext.KeyVersion)
+	// Another good one, of "other": the target may not call it a forgery.
+	other, err := hex.DecodeString("01000001025353f0b7ae2456053cdf745e66894816f8cc0a08141021c60ccbc12ac3a782f63d")
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(other, testContext.App, testContext.OrgID, testContext.UserID, testContext.Purpose, testContext.KeyVersion)
 	f.Add(env[:Overhead], "kydrive", "org-1", "user-1", "recovery", 258)
 	f.Add([]byte{1, 0, 0, 1, 2}, "kydrive", "org-1", "user-1", "recovery", 258)
 	f.Add([]byte{}, "", "\x00", "\xff", "master", -1)
@@ -320,7 +342,11 @@ func FuzzOpen(f *testing.F) {
 			}
 			return
 		}
-		if !bytes.Equal(in, env) || ctx != testContext || !bytes.Equal(got, plaintext) {
+		if bytes.Equal(in, env) && (ctx != testContext || !bytes.Equal(got, plaintext)) {
+			t.Fatalf("the pinned envelope opened as %q for %+v", got, ctx)
+		}
+		if _, err := check(testSubkey(), ctx); err != nil || len(in) != len(got)+Overhead || in[0] != version ||
+			binary.BigEndian.Uint32(in[1:headerBytes]) != uint32(ctx.KeyVersion) {
 			t.Fatalf("opened %x for %+v", in, ctx)
 		}
 	})

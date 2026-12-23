@@ -222,6 +222,9 @@ derives secrets under that same info.
 **Limits of its own.** A plaintext may have 1 MiB and each context field 1 KiB; `keyring.js`
 has neither limit. An empty `App` is refused here and accepted there.
 
+Nonces are random, so one subkey and context may seal at most 2^32 envelopes. The package
+does not count them.
+
 **Not promised.** An older envelope of the same context still opens: it holds no date and no
 counter. `Seal` and `Open` clear the wrap key they derive; the expanded AES key inside Go's
 cipher cannot be cleared, and the caller owns the subkey and the plaintext.

@@ -113,8 +113,9 @@ func newAEAD(subkey []byte, info string) (aead cipher.AEAD, err error) {
 	return aead, err
 }
 
-// Seal wraps plaintext for ctx under subkey. The nonce is random, so two calls never give the
-// same envelope. The caller keeps and clears subkey and plaintext.
+// Seal wraps plaintext for ctx under subkey. The nonce is random. Seal at most 2^32 envelopes for
+// one subkey and context: beyond that a repeated nonce is no longer negligible, and it would break
+// the encryption. The caller keeps and clears subkey and plaintext.
 func Seal(subkey []byte, ctx Context, plaintext []byte) ([]byte, error) {
 	info, err := check(subkey, ctx)
 	if err != nil {
