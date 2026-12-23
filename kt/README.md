@@ -55,8 +55,9 @@ requires a new version, not a replacement vector.
 
 `SafetyNumber(app, a, b)` gives two users the same number for their 32-byte
 account fingerprints (KyMessages master, KyNotes identity, KyDrive
-`vault.Key.Fingerprint()`), in either order. `app` is `kymessages`, `kynotes`
-or `kydrive`. Equal or wrong-length fingerprints are refused. Version 1 is:
+`vault.Key.Fingerprint()`, one KyPost defines over an account's mail keys), in
+either order. `app` is `kymessages`, `kynotes`, `kydrive` or `kypost`. Equal or
+wrong-length fingerprints are refused. Version 1 is:
 
 - digest: `SHA-256("ky-kt/safety-number/v1" ‖ 0x00 ‖ app ‖ 0x00 ‖ min(a,b) ‖ max(a,b))`,
   with the fingerprints ordered bytewise;

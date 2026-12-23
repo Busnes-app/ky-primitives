@@ -40,7 +40,7 @@ func TestSafetyNumberVectors(t *testing.T) {
 	if err := json.Unmarshal(b, &v); err != nil {
 		t.Fatal(err)
 	}
-	if v.Domain != kt.SafetyDomain || len(v.Numbers) != 6 || len(v.Invalid) != 8 || len(v.QR.Cases) != 16 {
+	if v.Domain != kt.SafetyDomain || len(v.Numbers) != 7 || len(v.Invalid) != 8 || len(v.QR.Cases) != 16 {
 		t.Fatal("incomplete safety-number vectors")
 	}
 	seen := map[string]bool{}
