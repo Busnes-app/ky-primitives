@@ -13,9 +13,15 @@ Keep unpublished changes separate from tagged releases.
 
 ## Unreleased source changes
 
-### v0.15.0 — pending
+### offsite/v0.3.1 — pending
 
-Based on `v0.14.0`. Planned as the next root-module minor version; not yet tagged.
+- Refresh AWS SDK Go v2 to `v1.51.1`, SFTP to `v1.13.13`, `golang.org/x/crypto` to `v0.62.0`, `golang.org/x/net` to `v0.65.0` (`GO-2026-7051`), and their Smithy dependencies. Public APIs and backup formats remain unchanged; no configuration or data migration is required. This patch version is planned against the last `offsite/v0.3.0` tag and is not yet published. SFTP `v1.13.13` includes the upstream fix for [GHSA-2cq8-f6vp-3rjq](https://github.com/pkg/sftp/security/advisories/GHSA-2cq8-f6vp-3rjq), an authenticated-client crash in its RequestServer. The production offsite adapter uses only the SFTP client API; the server API appears in test fixtures.
+
+## Root module
+
+### [v0.15.0 — 2026-12-23](https://github.com/Busnes-app/ky-primitives/tree/v0.15.0)
+
+Based on `v0.14.0`. Adds `password.DummyHash` for reject paths without a stored hash and deprecates `password.DummyVerify`, adds the org feed's export-only sign-in flag (`suitedir.Org.Export`), accepts the app label `kypost` for safety numbers (`kt.SafetyNumber`), and refreshes root dependencies (`golang.org/x/crypto` `v0.62.0`, `golang.org/x/net` `v0.65.0`). Existing calls and stored formats do not change, and upgrading needs no migration; apps opt in to the additions. The nested `offsite` module remains on its separate version stream (`offsite/v0.3.0`).
 
 - Root (minor): `password.DummyHash() (string, error)` returns a process-wide hash, made once
   with `Hash`'s parameters from a random plaintext, for reject paths that have no stored hash
@@ -31,17 +37,14 @@ Based on `v0.14.0`. Planned as the next root-module minor version; not yet tagge
   format migration is required.
 - Root (minor): `suitedir.Org.Export` reads `export` from the org feed: the org's members may
   sign in to take their data out while its status keeps other sign-ins out. Only a JSON `true` sets it;
-  missing (an older KyIdentity) or malformed is false and never fails `Orgs`. Additive. An app
-  that mirrors orgs has to store it to use it.
+  missing (an older KyIdentity) or malformed is false and never fails `Orgs`. Its type is
+  the new `suitedir.OptIn`. Additive. An app that mirrors orgs has to store it to use it.
 - Root (minor): `kt.SafetyNumber`, `Safety.VerifyQR` and their browser exports accept the app
   label `kypost`. Additive: the v1 format and every existing number stay the same. A release
   before this one refuses a `kypost` label.
-
-### offsite/v0.3.1 — pending
-
-- Refresh AWS SDK Go v2 to `v1.49.0`, SFTP to `v1.13.13`, `golang.org/x/crypto` to `v0.60.0`, `golang.org/x/net` to `v0.64.0` (`GO-2026-7051`), and their Smithy dependencies. Public APIs and backup formats remain unchanged; no configuration or data migration is required. This patch version is planned against the last `offsite/v0.3.0` tag and is not yet published. SFTP `v1.13.13` includes the upstream fix for [GHSA-2cq8-f6vp-3rjq](https://github.com/pkg/sftp/security/advisories/GHSA-2cq8-f6vp-3rjq), an authenticated-client crash in its RequestServer. The production offsite adapter uses only the SFTP client API; the server API appears in test fixtures.
-
-## Root module
+- Root (deps): bumps `golang.org/x/crypto` to `v0.62.0` and `golang.org/x/net` to `v0.65.0`, with
+  transitive `golang.org/x/sys` `v0.51.0` and `golang.org/x/text` `v0.45.0`. The Go vulnerability
+  database lists no fix in these updates. No API or format changes; no migration required.
 
 ### [v0.14.0 — 2026-12-11](https://github.com/Busnes-app/ky-primitives/tree/v0.14.0)
 
