@@ -221,6 +221,20 @@ type Org struct {
 	// These per-member send entitlements are zero when the feed does not publish them.
 	MemberSendPerHour      int `json:"memberSendPerHour,omitempty"`
 	MemberRecipientsPerDay int `json:"memberRecipientsPerDay,omitempty"`
+	// Export admits an export-only sign-in of the org's members while its Status keeps other
+	// sign-ins out: they may take their data out, and nothing else. It is false from a
+	// KyIdentity that does not send it. OrgDeletionScheduled admits such a sign-in without
+	// it, OrgDeleted never does.
+	Export OptIn `json:"export,omitempty"`
+}
+
+// OptIn is true only for a JSON true. Missing or malformed is false and never an error, so
+// it cannot fail the rest of an org, also where a caller decodes Org itself.
+type OptIn bool
+
+func (o *OptIn) UnmarshalJSON(raw []byte) error {
+	*o = string(raw) == "true"
+	return nil
 }
 
 const (

@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -418,6 +421,62 @@ func TestOrgsFollowsPagesFromSince(t *testing.T) {
 	}
 	if len(*queries) != 3 {
 		t.Fatalf("queries %q", *queries)
+	}
+}
+
+// The export field is one org's own: whatever it holds, the other fields and orgs stay as
+// they are, and an answer from a KyIdentity without it reads as before.
+func TestOrgsExport(t *testing.T) {
+	const org = `{"id":"%s","status":"%s","revision":%d,"home_region":"eu-central","enabled":true,"quotas":{"storage_gb":5},"memberSendPerHour":12%s}`
+	for _, tc := range []struct {
+		name, field string
+		want        OptIn
+	}{
+		{"missing", ``, false},
+		{"true", `,"export":true`, true},
+		{"false", `,"export":false`, false},
+		{"null", `,"export":null`, false},
+		{"text", `,"export":"true"`, false},
+		{"number", `,"export":1`, false},
+		{"object", `,"export":{"export":true}`, false},
+		{"list", `,"export":[true]`, false},
+		{"last of two", `,"export":true,"export":"no"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := `{"orgs":[` + fmt.Sprintf(org, "a", OrgSuspended, 5, tc.field) + `,` +
+				fmt.Sprintf(org, "b", OrgSuspended, 6, `,"export":true`) + `,` + fmt.Sprintf(org, "c", OrgActive, 7, ``) + `]}`
+			c, _ := suitePages(t, "orgs", map[string]string{"limit=500&since=0": page})
+			orgs, next, err := c.Orgs(context.Background(), 0)
+			if err != nil || next != 7 || len(orgs) != 3 {
+				t.Fatalf("orgs %+v next %d err %v", orgs, next, err)
+			}
+			want := []Org{
+				{ID: "a", Status: OrgSuspended, Revision: 5, Export: tc.want},
+				{ID: "b", Status: OrgSuspended, Revision: 6, Export: true},
+				{ID: "c", Status: OrgActive, Revision: 7},
+			}
+			for i := range want {
+				want[i].HomeRegion, want[i].Enabled, want[i].Quotas, want[i].MemberSendPerHour = "eu-central", true, json.RawMessage(`{"storage_gb":5}`), 12
+			}
+			if !reflect.DeepEqual(orgs, want) {
+				t.Fatalf("got  %+v\nwant %+v", orgs, want)
+			}
+		})
+	}
+}
+
+// KyPost decodes the feed itself, with Org embedded beside its own fields.
+func TestOrgExportInACallersOwnType(t *testing.T) {
+	var listed struct {
+		Org
+		Own int `json:"own"`
+	}
+	if err := json.Unmarshal([]byte(`{"id":"a","own":3,"export":"yes","revision":4}`), &listed); err != nil || listed.ID != "a" || listed.Own != 3 || listed.Revision != 4 || listed.Export {
+		t.Fatalf("listed %+v err %v", listed, err)
+	}
+	// An org without it is written as before.
+	if raw, err := json.Marshal(Org{ID: "a", Quotas: json.RawMessage(`{}`)}); err != nil || strings.Contains(string(raw), "export") {
+		t.Fatalf("%s %v", raw, err)
 	}
 }
 
