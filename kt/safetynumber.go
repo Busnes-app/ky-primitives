@@ -14,7 +14,7 @@ import (
 const SafetyDomain = "ky-kt/safety-number/v1"
 
 // safetyApps are the only app labels; each app's numbers differ for the same keys.
-var safetyApps = map[string]bool{"kymessages": true, "kynotes": true, "kydrive": true}
+var safetyApps = map[string]bool{"kymessages": true, "kynotes": true, "kydrive": true, "kypost": true}
 
 var (
 	ErrSafetyInput    = errors.New("kt: safety number needs a known app and two distinct 32-byte fingerprints")
