@@ -196,6 +196,46 @@ the subkey or `#kh=`.
 - Return paths for these flows: use `ssoroute.SafeReturnPath`, which refuses
   absolute, `//host` and backslash forms. Do not put a fragment on the redirect.
 
+## keyring1
+
+Seals and opens the `keyring/1` envelope for native clients. Until now only ky-ui's
+`keyring.js` could, in a browser. The envelope wraps one secret of one app under the 32-byte
+subkey the keyring handoff delivers.
+
+```go
+ctx := keyring1.Context{App: "kydrive", OrgID: orgID, UserID: sub, Purpose: "recovery", KeyVersion: 1}
+envelope, err := keyring1.Seal(subkey, ctx, secret)
+secret, err := keyring1.Open(subkey, ctx, envelope) // clear(secret) after use
+```
+
+**Format.** `0x01 ‖ key_version (4, big endian) ‖ nonce (12) ‖ ciphertext ‖ tag (16)`, AES-256-GCM.
+The wrap key is HKDF-SHA-256 of the subkey with 32 zero bytes as salt and
+`app "/keyring-wrap/v1" 0x00 org_id 0x00 user_id 0x00 purpose 0x00 key_version` as info; the
+same info is the additional data. `OrgID` and `UserID` are KyIdentity's `org_id` and `sub`.
+
+**Refusals.** `ErrSubkey`, `ErrContext`, `ErrTooLarge`, `ErrFormat` and `ErrKeyVersion` are
+decided from lengths and the header, before a key is derived or memory is used for the
+content. `ErrOpen` is everything the tag refuses and does not say what differed. No error
+carries an input. The purposes `master` and `backup` are refused, as in `keyring.js`: Chat
+derives secrets under that same info.
+
+**Limits of its own.** A plaintext may have 1 MiB and each context field 1 KiB; `keyring.js`
+has neither limit. An empty `App` is refused here and accepted there.
+
+Nonces are random, so one subkey and context may seal at most 2^32 envelopes. The package
+does not count them.
+
+**Not promised.** An older envelope of the same context still opens: it holds no date and no
+counter. `Seal` and `Open` clear the wrap key they derive; the expanded AES key inside Go's
+cipher cannot be cleared, and the caller owns the subkey and the plaintext.
+
+Pinned: ky-ui's fixture opens (`TestKyUIFixtureOpens`); ky-ui's own `keyring.js`, copied to
+`keyring1/testdata/`, opens Go's envelopes, refuses each changed byte, and Go opens its
+envelopes (`TestKeyringJS`, run by CI's `wasm` job on Node 26); wrong subkey, app,
+organisation, user, purpose or version, and short or over-long input
+(`TestOpenRefuses`); every changed bit (`TestEveryChangedByteIsRefused`); context rules
+(`TestContextIsChecked`); clearing (`TestWrapKeyIsCleared`); `FuzzOpen`.
+
 ## scim
 
 The SCIM 2.0 client KySignOn provisions accounts with, and the RFC 7643 User type it shares

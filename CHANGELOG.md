@@ -42,6 +42,10 @@ Based on `v0.14.0`. Adds `password.DummyHash` for reject paths without a stored 
 - Root (minor): `kt.SafetyNumber`, `Safety.VerifyQR` and their browser exports accept the app
   label `kypost`. Additive: the v1 format and every existing number stay the same. A release
   before this one refuses a `kypost` label.
+- Root (minor): new `keyring1` package seals and opens the `keyring/1` envelope (HKDF-SHA-256,
+  AES-256-GCM) that ky-ui's `keyring.js` writes in browsers, for native clients. It is bound to
+  app, organisation, user, purpose and key version. Additive; no existing format changes and no
+  migration is required.
 - Root (deps): bumps `golang.org/x/crypto` to `v0.62.0` and `golang.org/x/net` to `v0.65.0`, with
   transitive `golang.org/x/sys` `v0.51.0` and `golang.org/x/text` `v0.45.0`. The Go vulnerability
   database lists no fix in these updates. No API or format changes; no migration required.

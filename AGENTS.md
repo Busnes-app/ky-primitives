@@ -47,6 +47,10 @@ Shared security primitives for the Ky suite. Package contracts and usage live in
   are a cross-language contract pinned to ECMAScript `JSON.stringify` UTF-8 bytes (never escaping
   `/`, `&`, `<`, `>`, non-ASCII, `U+2028`, or `U+2029`) and rejecting invalid UTF-8 / lone
   UTF-16 surrogates (`U+D800..U+DFFF`).
+- `keyring1` is the Go side of ky-ui's `sealEnvelope`/`openEnvelope`; the format is a cross-language
+  contract with envelopes already stored by the apps, so never change it, only add a version byte.
+  `keyring1/testdata/keyring.js` is ky-ui's `src/keyring.js` unedited, named in `keyring1/testdata/README.md`:
+  replace the whole file when ky-ui changes it, never patch it here.
 - `kt.SafetyNumber` framing, digits and QR text (v1) and `kt/testdata/safety-number.json` are a
   cross-language contract for every app: change them only with a new `SafetyDomain` version.
   `VerifyQR` reads only the digest from a QR, never a peer identifier, URL or key.
