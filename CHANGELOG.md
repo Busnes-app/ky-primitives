@@ -29,6 +29,10 @@ Based on `v0.14.0`. Planned as the next root-module minor version; not yet tagge
   `stored, err := password.DummyHash()` followed by `password.Verify(plaintext, stored)`, and
   handle `ErrBusy` from either call as the caller already handles it from `Verify`. No data or
   format migration is required.
+- Root (minor): `suitedir.Org.Export` reads `export` from the org feed: the org's members may
+  sign in to take their data out while its status keeps other sign-ins out. Only a JSON `true` sets it;
+  missing (an older KyIdentity) or malformed is false and never fails `Orgs`. Additive. An app
+  that mirrors orgs has to store it to use it.
 
 ### offsite/v0.3.1 — pending
 

@@ -290,6 +290,12 @@ the whole call, so an app never moves past an org it did not apply (`TestOrgs*`)
 cursor fails the call. Stop serving an org that is not `OrgActive`; drop its data only at
 `OrgDeleted`.
 
+One exception to that: `Org.Export` admits an export-only sign-in while the org's status keeps
+other sign-ins out. `OrgDeletionScheduled` admits one without it, `OrgDeleted` never does. Such
+a session takes the member's own data out and reaches nothing else. Only a JSON `true` sets it. Missing (an older KyIdentity) or
+malformed is false and does not fail the call (`TestOrgsExport`). An app that mirrors orgs
+stores it with the status, and sees a change like any other, by the org's new revision.
+
 `GroupChanges(ctx, position, restoreGeneration, limit)` (multi-tenant KyIdentity only) reads
 one page of the calling app's suite groups that changed after `position` across every org
 `Orgs` lists: each a full `Group` snapshot with its `OrgID` and install-wide `Revision`.
