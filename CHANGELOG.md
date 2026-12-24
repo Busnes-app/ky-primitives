@@ -13,6 +13,13 @@ Keep unpublished changes separate from tagged releases.
 
 ## Unreleased source changes
 
+### Root module, next minor — pending
+
+- `oidcverify.LogoutClaims.Reason` carries the issuer's optional top-level `ky_reason` claim from
+  a back-channel logout token, exactly as sent. It is empty when the claim is missing or not a
+  string; neither fails the logout. Receivers treat an empty or unknown reason as an ordinary
+  sign-out. Additive: which tokens are accepted does not change, and no migration is required.
+
 ### offsite/v0.3.1 — pending
 
 - Refresh AWS SDK Go v2 to `v1.51.1`, SFTP to `v1.13.13`, `golang.org/x/crypto` to `v0.62.0`, `golang.org/x/net` to `v0.65.0` (`GO-2026-7051`), and their Smithy dependencies. Public APIs and backup formats remain unchanged; no configuration or data migration is required. This patch version is planned against the last `offsite/v0.3.0` tag and is not yet published. SFTP `v1.13.13` includes the upstream fix for [GHSA-2cq8-f6vp-3rjq](https://github.com/pkg/sftp/security/advisories/GHSA-2cq8-f6vp-3rjq), an authenticated-client crash in its RequestServer. The production offsite adapter uses only the SFTP client API; the server API appears in test fixtures.

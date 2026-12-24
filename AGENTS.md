@@ -56,7 +56,8 @@ Shared security primitives for the Ky suite. Package contracts and usage live in
   `VerifyQR` reads only the digest from a QR, never a peer identifier, URL or key.
 - `oidcverify.VerifyLogout` returns logout-only claims. Share signature/JWKS verification
   with authentication while retaining separate purpose checks; logout tokens must fail
-  `Verify`, `VerifyWithNonce`, and `Middleware`.
+  `Verify`, `VerifyWithNonce`, and `Middleware`. `LogoutClaims.Reason` is advisory: a missing or
+  mistyped `ky_reason` is empty and never fails the logout.
 - `hybridsig` keeps kyguard's construction and its tagged encodings; `hybridsig/testdata/vectors.json`
   is a cross-language contract. A new algorithm gets a new tag, never a reinterpreted one.
 - `recoveryclient.LoadRecoveryKey` validates retained custodian topology at the persistence-read boundary (`2 <= k <= n <= 255`) without repairing missing or corrupt pins/settings.
