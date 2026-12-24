@@ -126,6 +126,11 @@ durable replay check, session invalidation and audit transaction; this primitive
 only and deliberately holds no replay database. Store replay IDs across restart and check
 them atomically with invalidation so concurrent deliveries cannot replay a logout.
 
+`Reason` is the issuer's optional top-level `ky_reason` claim, exactly as sent. A missing
+claim, or one that is not a string, gives an empty `Reason` and never fails the logout.
+Treat an empty or unknown reason as an ordinary sign-out. A reason never widens the scope:
+act on it only for the sessions this logout already names.
+
 **Authentication compatibility:** `Verify`, `VerifyWithNonce` and `Middleware` now accept
 only an absent/empty `typ`, `JWT`, or `at+jwt`, and reject any `events` claim. An ID token
 with a logout type cannot authenticate, and ordinary ID/access tokens cannot authorize

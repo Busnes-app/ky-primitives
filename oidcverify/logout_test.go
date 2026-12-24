@@ -63,6 +63,44 @@ func TestVerifyLogoutScopesAndReplayBoundary(t *testing.T) {
 	}
 }
 
+func TestVerifyLogoutReason(t *testing.T) {
+	is := newIssuer(t)
+	v := is.verifier()
+	now := time.Date(2026, 9, 14, 12, 0, 0, 0, time.UTC)
+	v.Now = func() time.Time { return now }
+	for _, tc := range []struct {
+		name   string
+		mutate func(map[string]any)
+		want   string
+	}{
+		{"missing", func(map[string]any) {}, ""},
+		{"known", func(c map[string]any) { c["ky_reason"] = "access_revoked" }, "access_revoked"},
+		{"unknown", func(c map[string]any) { c["ky_reason"] = "something_new" }, "something_new"},
+		{"empty", func(c map[string]any) { c["ky_reason"] = "" }, ""},
+		{"null", func(c map[string]any) { c["ky_reason"] = nil }, ""},
+		{"number", func(c map[string]any) { c["ky_reason"] = 1 }, ""},
+		{"boolean", func(c map[string]any) { c["ky_reason"] = true }, ""},
+		{"array", func(c map[string]any) { c["ky_reason"] = []string{"access_revoked"} }, ""},
+		{"object", func(c map[string]any) { c["ky_reason"] = map[string]any{"value": "access_revoked"} }, ""},
+		{"other spelling", func(c map[string]any) { c["KY_REASON"] = "access_revoked" }, ""},
+		{"inside the event", func(c map[string]any) {
+			c["events"] = map[string]any{backchannelLogoutEvent: map[string]any{"ky_reason": "access_revoked"}}
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header, claims := logoutFixture(is, now)
+			tc.mutate(claims)
+			c, err := v.VerifyLogout(context.Background(), is.mint(header, claims, nil))
+			if err != nil || c.Reason != tc.want {
+				t.Fatalf("reason %q, %v; want %q", c.Reason, err, tc.want)
+			}
+			if c.Subject != "user-1" || c.SessionID != "session-1" {
+				t.Fatalf("the reason changed the scope: %+v", c)
+			}
+		})
+	}
+}
+
 func TestVerifyLogoutRejectsInvalidClaims(t *testing.T) {
 	is := newIssuer(t)
 	v := is.verifier()

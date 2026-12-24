@@ -22,9 +22,13 @@ var ErrLogoutClaims = errors.New("oidcverify: invalid logout claims")
 // The receiver must atomically record (Issuer, JWTID) with session invalidation and
 // retain it through ReplayUntil, including across restart. Verification is stateless.
 type LogoutClaims struct {
-	Issuer      string
-	Subject     string
-	SessionID   string
+	Issuer    string
+	Subject   string
+	SessionID string
+	// Reason is the issuer's ky_reason claim as sent: why the sessions end. It is empty when
+	// the claim is missing or not a string. It never widens what the logout ends, and a value
+	// the receiver does not know means an ordinary sign-out.
+	Reason      string
 	Audience    []string
 	JWTID       string
 	IssuedAt    time.Time
@@ -68,6 +72,11 @@ func (v *Verifier) VerifyLogout(ctx context.Context, token string) (LogoutClaims
 	if err := json.Unmarshal(events[backchannelLogoutEvent], &event); err != nil || event == nil {
 		return LogoutClaims{}, ErrLogoutClaims
 	}
+	// Advisory: a malformed reason must not keep a session alive, so it is dropped, not refused.
+	var reason string
+	if err := json.Unmarshal(c.Raw["ky_reason"], &reason); err != nil {
+		reason = ""
+	}
 	replayUntil := c.ExpiresAt.Add(v.leeway())
 	if freshUntil := c.IssuedAt.Add(MaxLogoutTokenAge).Add(v.leeway()); freshUntil.Before(replayUntil) {
 		replayUntil = freshUntil
@@ -76,7 +85,7 @@ func (v *Verifier) VerifyLogout(ctx context.Context, token string) (LogoutClaims
 		return LogoutClaims{}, ErrExpired
 	}
 	return LogoutClaims{
-		Issuer: c.Issuer, Subject: sub, SessionID: sid, Audience: c.Audience, JWTID: jti,
+		Issuer: c.Issuer, Subject: sub, SessionID: sid, Reason: reason, Audience: c.Audience, JWTID: jti,
 		IssuedAt: c.IssuedAt, ExpiresAt: c.ExpiresAt, ReplayUntil: replayUntil, KeyID: c.KeyID,
 		Algorithm: c.Algorithm,
 	}, nil
