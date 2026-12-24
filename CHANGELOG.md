@@ -13,18 +13,26 @@ Keep unpublished changes separate from tagged releases.
 
 ## Unreleased source changes
 
-### Root module, next minor — pending
-
-- `oidcverify.LogoutClaims.Reason` carries the issuer's optional top-level `ky_reason` claim from
-  a back-channel logout token, exactly as sent. It is empty when the claim is missing or not a
-  string; neither fails the logout. Receivers treat an empty or unknown reason as an ordinary
-  sign-out. Additive: which tokens are accepted does not change, and no migration is required.
-
 ### offsite/v0.3.1 — pending
 
 - Refresh AWS SDK Go v2 to `v1.51.1`, SFTP to `v1.13.13`, `golang.org/x/crypto` to `v0.62.0`, `golang.org/x/net` to `v0.65.0` (`GO-2026-7051`), and their Smithy dependencies. Public APIs and backup formats remain unchanged; no configuration or data migration is required. This patch version is planned against the last `offsite/v0.3.0` tag and is not yet published. SFTP `v1.13.13` includes the upstream fix for [GHSA-2cq8-f6vp-3rjq](https://github.com/pkg/sftp/security/advisories/GHSA-2cq8-f6vp-3rjq), an authenticated-client crash in its RequestServer. The production offsite adapter uses only the SFTP client API; the server API appears in test fixtures.
 
 ## Root module
+
+### [v0.16.0 — 2026-12-24](https://github.com/Busnes-app/ky-primitives/tree/v0.16.0)
+
+Based on `v0.15.0`. Adds the `keyring1` package, which seals and opens `keyring/1` envelopes in Go, and `oidcverify.LogoutClaims.Reason`, the issuer's optional reason in a back-channel logout token. Dependencies are the same as in `v0.15.0`. Existing calls and stored formats do not change, and upgrading needs no migration; apps opt in to the additions. The nested `offsite` module remains on its separate version stream (`offsite/v0.3.0`).
+
+- Root (minor): `keyring1.Seal` and `keyring1.Open` write and read the `keyring/1` envelope of
+  ky-ui's `src/keyring.js`: AES-256-GCM under a key derived with HKDF-SHA-256 from the app's
+  32-byte subkey. App, organisation, user, purpose and key version are authenticated. An
+  envelope has no date and no counter, so noticing an older one is the caller's job. Plaintexts
+  are limited to 1 MiB and text fields to 1 KiB; `keyring.js` has no such limits. Additive.
+- Root (minor): `oidcverify.LogoutClaims.Reason` carries the issuer's optional top-level
+  `ky_reason` claim from a back-channel logout token, exactly as sent. It is empty when the claim
+  is missing or not a string; neither fails the logout. Receivers treat an empty or unknown
+  reason as an ordinary sign-out. Additive: which tokens are accepted does not change. Code that
+  builds `LogoutClaims` without field names has to name them.
 
 ### [v0.15.0 — 2026-12-23](https://github.com/Busnes-app/ky-primitives/tree/v0.15.0)
 
