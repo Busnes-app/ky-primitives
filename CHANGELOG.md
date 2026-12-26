@@ -13,6 +13,12 @@ Keep unpublished changes separate from tagged releases.
 
 ## Unreleased source changes
 
+### Root module — pending
+
+- Root (minor): new `addresskey` package (Go 1.27): calculates the OpenPGP keys of a mail address, v4 (Ed25519, X25519) and
+  v6 (ML-DSA-65+Ed25519, ML-KEM-768+X25519), from one 32-byte secret with HKDF-SHA-512, as whole packets that are always the
+  same bytes. `addresskey/testdata/address-key-v1.json` is the contract for other languages. Standard library only; additive.
+
 ### offsite/v0.3.1 — pending
 
 - Refresh AWS SDK Go v2 to `v1.51.1`, SFTP to `v1.13.13`, `golang.org/x/crypto` to `v0.62.0`, `golang.org/x/net` to `v0.65.0` (`GO-2026-7051`), and their Smithy dependencies. Public APIs and backup formats remain unchanged; no configuration or data migration is required. This patch version is planned against the last `offsite/v0.3.0` tag and is not yet published. SFTP `v1.13.13` includes the upstream fix for [GHSA-2cq8-f6vp-3rjq](https://github.com/pkg/sftp/security/advisories/GHSA-2cq8-f6vp-3rjq), an authenticated-client crash in its RequestServer. The production offsite adapter uses only the SFTP client API; the server API appears in test fixtures.

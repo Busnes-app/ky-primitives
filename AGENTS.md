@@ -60,6 +60,9 @@ Shared security primitives for the Ky suite. Package contracts and usage live in
   mistyped `ky_reason` is empty and never fails the logout.
 - `hybridsig` keeps kyguard's construction and its tagged encodings; `hybridsig/testdata/vectors.json`
   is a cross-language contract. A new algorithm gets a new tag, never a reinterpreted one.
+- `addresskey` v1 is frozen down to every packet byte, signatures included, and `addresskey/testdata/address-key-v1.json`
+  is a cross-language contract: mail already encrypted opens only if the same key comes out again. Never edit a published
+  vector; a change is a new version beside v1. Don't replace its packet code or its derivation with a library's key generation.
 - `recoveryclient.LoadRecoveryKey` validates retained custodian topology at the persistence-read boundary (`2 <= k <= n <= 255`) without repairing missing or corrupt pins/settings.
 - `suitedir` follows KyIdentity-server `docs/SUITE-DIRECTORY.md`. It validates at the
   boundary: invalid apps and people without a sub or email are dropped, a peer needs an HTTPS URL and a 32-byte secret;

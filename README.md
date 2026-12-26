@@ -58,6 +58,7 @@ Each package's contract, the flaws it replaced and the tests that pin it are in 
 | [`pqtls`](docs/STRONG-CRYPTO.md#hybrid-post-quantum-tls-key-exchange-pqtls) | Pins Ky-to-Ky TLS links to the hybrid X25519MLKEM768 key exchange and proves it in handshake tests. |
 | [`netallow`](docs/NETWORK.md#netallow) | The office-network allowlist that exempts requests from per-IP rate limits. |
 | [`applysetup`](docs/INSTALLER-SETUP.md#applysetup) | Container-local installer bundle decoding, refusals, and staged preparation. |
+| [`addresskey`](docs/ADDRESSKEY.md#addresskey) | Calculates the OpenPGP keys of a mail address, v4 and post-quantum v6, from one 32-byte secret (Go 1.27). |
 | [`hybridsig`](docs/HYBRIDSIG.md#hybridsig) | ML-DSA-65 + Ed25519 signatures, both required, in a Ky-internal format (Go 1.27); also built for browsers as `cmd/pqwasm`. |
 | [`kt`](kt/README.md) | Verify a witnessed key-transparency checkpoint, continuity, and map inclusion or absence. The KyMessages verifier also builds for browsers with Go 1.27. Shared app safety numbers. |
 
