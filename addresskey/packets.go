@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/bits"
+	"slices"
 )
 
 // OpenPGP numbers (RFC 9580 sections 5, 9; RFC 9980 for 30 and 35).
@@ -116,10 +117,12 @@ func v4Key(secret []byte, address string) (*Key, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer clear(seed)
 	x, err := derive(secret, "v4-encrypt", address, 32)
 	if err != nil {
 		return nil, err
 	}
+	defer clear(x)
 	salt, err := derive(secret, "v4-salt", address, 32)
 	if err != nil {
 		return nil, err
@@ -129,18 +132,22 @@ func v4Key(secret []byte, address string) (*Key, error) {
 		return nil, err
 	}
 	ed := ed25519.NewKeyFromSeed(seed)
+	defer clear(ed)
 
 	primary := half{public: join([]byte{4}, created, []byte{algEdDSA}, oidEd, mpi(append([]byte{0x40}, ed[32:]...)))}
 	primary.secret = v4Secret(seed)
+	defer clear(primary.secret)
 	subkey := half{public: join([]byte{4}, created, []byte{algECDH}, oidX, mpi(append([]byte{0x40}, xPub...)), kdfParams)}
 	// The one value OpenPGP stores in another form: clamped, and as a big-endian number.
 	stored := make([]byte, 32)
+	defer clear(stored)
 	for i := range x {
 		stored[31-i] = x[i]
 	}
 	stored[31] &= 248
 	stored[0] = stored[0]&127 | 64
 	subkey.secret = v4Secret(stored)
+	defer clear(subkey.secret)
 
 	s := signer{primary: primary, alg: algEdDSA, sign: func(digest []byte) ([]byte, error) {
 		sig := ed25519.Sign(ed, digest)
@@ -185,15 +192,18 @@ func v6Key(secret []byte, address string) (*Key, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer clear(seeds)
 	dec, err := derive(secret, "v6-encrypt", address, 32+mlkem.SeedSize)
 	if err != nil {
 		return nil, err
 	}
+	defer clear(dec)
 	salts, err := derive(secret, "v6-salt", address, 3*32)
 	if err != nil {
 		return nil, err
 	}
 	ed := ed25519.NewKeyFromSeed(seeds[:32])
+	defer clear(ed)
 	ml, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seeds[32:])
 	if err != nil {
 		return nil, fmt.Errorf("addresskey: %w", err)
@@ -209,6 +219,8 @@ func v6Key(secret []byte, address string) (*Key, error) {
 
 	primary := v6Half(algMLDSA65, join(ed[32:], ml.PublicKey().Bytes()), seeds)
 	subkey := v6Half(algMLKEM768, join(xPub, kem.EncapsulationKey().Bytes()), dec)
+	defer clear(primary.secret)
+	defer clear(subkey.secret)
 	s := signer{primary: primary, alg: algMLDSA65, sign: func(digest []byte) ([]byte, error) {
 		// Deterministic, so that a certificate has one form only. Both halves sign the digest.
 		sig, err := ml.SignDeterministic(digest, &mldsa.Options{})
@@ -238,9 +250,11 @@ func memberKey(secret []byte) (*Key, error) {
 		return nil, err
 	}
 	ed := ed25519.NewKeyFromSeed(secret)
+	defer clear(ed)
 	s := signer{primary: v6Half(algEd25519, ed[32:], secret), alg: algEd25519, sign: func(digest []byte) ([]byte, error) {
 		return ed25519.Sign(ed, digest), nil
 	}}
+	defer clear(s.primary.secret)
 	direct, uid, err := s.v6Certify(MemberUserID, salts)
 	if err != nil {
 		return nil, err
@@ -279,14 +293,25 @@ func (s signer) v6Issuer() []byte {
 func assemble(primary half, direct []byte, userID string, uid []byte, subkey *half, binding []byte) *Key {
 	k := &Key{Fingerprint: primary.fingerprint()}
 	middle := join(direct, packet(tagUserID, []byte(userID)), uid)
-	k.Certificate = join(packet(tagPublicKey, primary.public), middle)
-	k.Private = join(packet(tagSecretKey, join(primary.public, primary.secret)), middle)
-	if subkey != nil {
-		k.Subkey = subkey.fingerprint()
-		k.Certificate = join(k.Certificate, packet(tagPublicSubkey, subkey.public), binding)
-		k.Private = join(k.Private, packet(tagSecretSubkey, join(subkey.public, subkey.secret)), binding)
+	secret := secretPacket(tagSecretKey, primary)
+	defer clear(secret)
+	if subkey == nil {
+		k.Certificate = join(packet(tagPublicKey, primary.public), middle)
+		k.Private = join(secret, middle)
+		return k
 	}
+	secretSub := secretPacket(tagSecretSubkey, *subkey)
+	defer clear(secretSub)
+	k.Subkey = subkey.fingerprint()
+	k.Certificate = join(packet(tagPublicKey, primary.public), middle, packet(tagPublicSubkey, subkey.public), binding)
+	k.Private = join(secret, middle, secretSub, binding)
 	return k
+}
+
+func secretPacket(tag byte, h half) []byte {
+	body := join(h.public, h.secret)
+	defer clear(body)
+	return packet(tag, body)
 }
 
 func v6Half(alg byte, public, secret []byte) half {
@@ -299,11 +324,12 @@ func v6Half(alg byte, public, secret []byte) half {
 // v4Secret is an unlocked v4 secret: usage 0, the number, and the sum of its bytes.
 func v4Secret(b []byte) []byte {
 	m := mpi(b)
+	defer clear(m)
 	var sum uint16
 	for _, c := range m {
 		sum += uint16(c)
 	}
-	return binary.BigEndian.AppendUint16(join([]byte{0}, m), sum)
+	return join([]byte{0}, m, binary.BigEndian.AppendUint16(nil, sum))
 }
 
 func x25519Public(secret []byte) ([]byte, error) {
@@ -347,10 +373,5 @@ func length(n int) []byte {
 	return []byte{byte((n-192)>>8) + 192, byte(n - 192)}
 }
 
-func join(parts ...[]byte) []byte {
-	var out []byte
-	for _, p := range parts {
-		out = append(out, p...)
-	}
-	return out
-}
+// join allocates once, so that no part of a secret stays behind in a buffer it outgrew.
+func join(parts ...[]byte) []byte { return slices.Concat(parts...) }

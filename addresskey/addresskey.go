@@ -22,6 +22,10 @@
 // Go's own key generation is not used anywhere: how many random bytes a library takes, and in
 // which order, may change with every version. The package writes the packets itself (RFC 9580
 // and RFC 9980) and takes from the standard library only what standards fix.
+//
+// Every buffer of its own that held a secret is cleared before a function returns. What the
+// standard library copied into its own key values can't be cleared and is left to the garbage
+// collector. Key.Private and the secret passed in are the caller's to clear.
 package addresskey
 
 import (
