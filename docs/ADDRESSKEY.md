@@ -62,8 +62,10 @@ Find it by the fingerprint stored with each address, not by its form.
 **Checking a certificate without the secret.** A server that is asked to publish a certificate calls
 `CheckV4` or `CheckV6` with the address. They make the certificate again from its public keys, salts and
 signatures and compare every byte, so they accept only the form above, with valid self-signatures and
-subkeys that can be encrypted to. They return the fingerprints, or `ErrCertificate`. They can't tell
-from which secret the keys come, or whether they come from one at all.
+subkeys that can be encrypted to. Curve points must be in their one canonical form and not of low order:
+anybody can sign for an Ed25519 key of low order. They return the fingerprints, or `ErrCertificate`, or
+`ErrAddress` if the address isn't one. They can't tell from which secret the keys come, or whether they
+come from one at all.
 
 **What the caller has to do.** Store with each address the version, the member's fingerprint
 and both certificates' fingerprints, and compare a calculated fingerprint with the stored one

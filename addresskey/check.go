@@ -10,6 +10,7 @@ import (
 	"crypto/mlkem"
 	"encoding/binary"
 	"errors"
+	"math/big"
 	"slices"
 )
 
@@ -26,7 +27,8 @@ const (
 
 // CheckV4 reads a certificate made by V4 for address, for somebody who doesn't have the secret:
 // a server that is asked to publish it. It accepts nothing but the frozen form, byte for byte,
-// with valid self-signatures, and says ErrCertificate for everything else. Private is nil.
+// with valid self-signatures, and says ErrCertificate for everything else, or ErrAddress if address
+// isn't one. Private is nil.
 //
 // It can't tell whether the keys were calculated from a secret, or from which one.
 func CheckV4(certificate []byte, address string) (*Key, error) {
@@ -63,7 +65,7 @@ func checkV4(packets [][]byte, address string) (*Key, error) {
 	}
 	ed, ok := tail(packets[0], 0, ed25519.PublicKeySize)
 	x, ok2 := tail(packets[3], len(kdfParams), 32)
-	if !ok || !ok2 || !x25519Usable(x) {
+	if !ok || !ok2 || !ed25519Usable(ed) || !x25519Usable(x) {
 		return nil, ErrCertificate
 	}
 	var salts []byte
@@ -100,7 +102,7 @@ func checkV6(packets [][]byte, address string) (*Key, error) {
 	}
 	public, ok := tail(packets[0], 0, v6PublicBytes)
 	encrypt, ok2 := tail(packets[4], 0, v6SubkeyBytes)
-	if !ok || !ok2 || !x25519Usable(encrypt[:32]) {
+	if !ok || !ok2 || !ed25519Usable(public[:ed25519.PublicKeySize]) || !x25519Usable(encrypt[:32]) {
 		return nil, ErrCertificate
 	}
 	if _, err := mlkem.NewEncapsulationKey768(encrypt[32:]); err != nil {
@@ -196,8 +198,42 @@ func number(b []byte) (n, rest []byte, ok bool) {
 	return n, b[2+size:], true
 }
 
-// x25519Usable refuses the few points that give everybody the same shared secret.
+var fieldPrime = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 255), big.NewInt(19))
+
+// coordinate reads the 32 bytes of a point's coordinate, which has one form only: below the prime.
+func coordinate(b []byte) (*big.Int, bool) {
+	b = slices.Clone(b)
+	slices.Reverse(b)
+	n := new(big.Int).SetBytes(b)
+	return n, n.Cmp(fieldPrime) < 0
+}
+
+// ed25519Usable refuses the few keys for which anybody can make a signature that Verify accepts:
+// those of low order. They are the same points as X25519's, under u = (1+y) / (1-y).
+func ed25519Usable(key []byte) bool {
+	key = slices.Clone(key)
+	key[31] &= 0x7f // the sign of x
+	y, ok := coordinate(key)
+	if !ok {
+		return false
+	}
+	one := big.NewInt(1)
+	u := new(big.Int).Sub(one, y)
+	if u.ModInverse(u.Mod(u, fieldPrime), fieldPrime) == nil {
+		return false // y = 1, the neutral point
+	}
+	u.Mod(u.Mul(u, y.Add(y, one)), fieldPrime)
+	point := u.FillBytes(make([]byte, 32))
+	slices.Reverse(point)
+	return x25519Usable(point)
+}
+
+// x25519Usable refuses the few points that give everybody the same shared secret, and second forms
+// of a point, which ECDH would take.
 func x25519Usable(point []byte) bool {
+	if _, ok := coordinate(point); !ok {
+		return false
+	}
 	public, err := ecdh.X25519().NewPublicKey(point)
 	if err != nil {
 		return false
