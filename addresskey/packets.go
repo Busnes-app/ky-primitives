@@ -134,10 +134,10 @@ func v4Key(secret []byte, address string) (*Key, error) {
 	ed := ed25519.NewKeyFromSeed(seed)
 	defer clear(ed)
 
-	primary := half{public: join([]byte{4}, created, []byte{algEdDSA}, oidEd, mpi(append([]byte{0x40}, ed[32:]...)))}
+	primary := v4Primary(ed[32:])
 	primary.secret = v4Secret(seed)
 	defer clear(primary.secret)
-	subkey := half{public: join([]byte{4}, created, []byte{algECDH}, oidX, mpi(append([]byte{0x40}, xPub...)), kdfParams)}
+	subkey := v4Subkey(xPub)
 	// The one value OpenPGP stores in another form: clamped, and as a big-endian number.
 	stored := make([]byte, 32)
 	defer clear(stored)
@@ -153,13 +153,30 @@ func v4Key(secret []byte, address string) (*Key, error) {
 		sig := ed25519.Sign(ed, digest)
 		return append(mpi(sig[:32]), mpi(sig[32:])...), nil
 	}}
-	fp := primary.fingerprint()
+	uid, binding, err := s.v4Certify(address, subkey, salt)
+	if err != nil {
+		return nil, err
+	}
+	return assemble(primary, nil, address, uid, &subkey, binding), nil
+}
+
+func v4Primary(ed []byte) half {
+	return half{public: join([]byte{4}, created, []byte{algEdDSA}, oidEd, mpi(append([]byte{0x40}, ed...)))}
+}
+
+func v4Subkey(x []byte) half {
+	return half{public: join([]byte{4}, created, []byte{algECDH}, oidX, mpi(append([]byte{0x40}, x...)), kdfParams)}
+}
+
+// v4Certify makes the user ID's certification, which carries the preferences, and the subkey's binding.
+func (s signer) v4Certify(address string, subkey half, salt []byte) (uid, binding []byte, err error) {
+	fp := s.primary.fingerprint()
 	issuerID := subpacket(16, fp[12:])
 	issuer := subpacket(33, append([]byte{4}, fp...))
 	notation := func(salt []byte) []byte {
 		return subpacket(20, join([]byte{0, 0, 0, 0, 0, byte(len(saltNotation)), 0, byte(len(salt))}, []byte(saltNotation), salt))
 	}
-	uid, err := s.signature(sigUserID, nil, join(
+	uid, err = s.signature(sigUserID, nil, join(
 		subpacket(2|critical, created),
 		subpacket(11, []byte{9, 7}),
 		issuerID,
@@ -170,21 +187,18 @@ func v4Key(secret []byte, address string) (*Key, error) {
 		subpacket(27|critical, []byte{certifyAndUse}),
 		subpacket(30, []byte{1}),
 		issuer,
-	), join(primary.hashed(), hashedUserID(address)))
+	), join(s.primary.hashed(), hashedUserID(address)))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	binding, err := s.signature(sigSubkey, nil, join(
+	binding, err = s.signature(sigSubkey, nil, join(
 		subpacket(2|critical, created),
 		issuerID,
 		notation(salt[16:]),
 		subpacket(27|critical, []byte{encrypts}),
 		issuer,
-	), join(primary.hashed(), subkey.hashed()))
-	if err != nil {
-		return nil, err
-	}
-	return assemble(primary, nil, address, uid, &subkey, binding), nil
+	), join(s.primary.hashed(), subkey.hashed()))
+	return uid, binding, err
 }
 
 func v6Key(secret []byte, address string) (*Key, error) {
@@ -233,11 +247,7 @@ func v6Key(secret []byte, address string) (*Key, error) {
 	if err != nil {
 		return nil, err
 	}
-	binding, err := s.signature(sigSubkey, salts[64:], join(
-		subpacket(2|critical, created),
-		subpacket(27|critical, []byte{encrypts}),
-		s.v6Issuer(),
-	), join(primary.hashed(), subkey.hashed()))
+	binding, err := s.v6Bind(subkey, salts)
 	if err != nil {
 		return nil, err
 	}
@@ -283,6 +293,15 @@ func (s signer) v6Certify(userID string, salts []byte) (direct, uid []byte, err 
 		s.v6Issuer(),
 	), join(s.primary.hashed(), hashedUserID(userID)))
 	return direct, uid, err
+}
+
+// v6Bind makes the subkey's binding.
+func (s signer) v6Bind(subkey half, salts []byte) ([]byte, error) {
+	return s.signature(sigSubkey, salts[64:], join(
+		subpacket(2|critical, created),
+		subpacket(27|critical, []byte{encrypts}),
+		s.v6Issuer(),
+	), join(s.primary.hashed(), subkey.hashed()))
 }
 
 func (s signer) v6Issuer() []byte {

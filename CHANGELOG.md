@@ -18,6 +18,7 @@ Keep unpublished changes separate from tagged releases.
 - Root (minor): new `addresskey` package (Go 1.27): calculates the OpenPGP keys of a mail address, v4 (Ed25519, X25519) and
   v6 (ML-DSA-65+Ed25519, ML-KEM-768+X25519), from one 32-byte secret with HKDF-SHA-512, as whole packets that are always the
   same bytes. `addresskey/testdata/address-key-v1.json` is the contract for other languages. Standard library only; additive.
+  `CheckV4` and `CheckV6` read such a certificate without the secret and accept only that form, byte for byte.
 
 ### offsite/v0.3.1 — pending
 
