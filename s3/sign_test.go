@@ -2,6 +2,9 @@ package s3
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -34,5 +37,42 @@ func TestSignaturesMatchExistingAWSSigner(t *testing.T) {
 		if !strings.HasSuffix(r.Header.Get("Authorization"), "Signature="+test.signature) {
 			t.Errorf("signature mismatch for %s %s: %s", test.method, r.URL, r.Header.Get("Authorization"))
 		}
+	}
+}
+
+// The replaced clock reaches the signature of a real request; New keeps the machine's clock.
+func TestNewWithClockSignsWithThatClock(t *testing.T) {
+	var date, authorization string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		date, authorization = r.Header.Get("X-Amz-Date"), r.Header.Get("Authorization")
+	}))
+	defer server.Close()
+	cfg := Config{Endpoint: server.URL, Bucket: "bucket", AccessKey: testAccess, SecretKey: testSecret, HTTP: server.Client()}
+	if _, err := NewWithClock(cfg, nil); !errors.Is(err, ErrInvalid) {
+		t.Fatal("accepted a missing clock", err)
+	}
+	if _, err := NewWithClock(Config{}, time.Now); !errors.Is(err, ErrInvalid) {
+		t.Fatal("accepted an invalid configuration", err)
+	}
+	when := time.Date(2026, 11, 23, 1, 2, 3, 0, time.UTC)
+	old, err := NewWithClock(cfg, func() time.Time { return when })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Put(t.Context(), "key", strings.NewReader("x"), 1); err != nil {
+		t.Fatal(err)
+	}
+	if date != "20261123T010203Z" || !strings.Contains(authorization, "/20261123/") {
+		t.Fatalf("signed at %q with %q", date, authorization)
+	}
+	current, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := current.Put(t.Context(), "key", strings.NewReader("x"), 1); err != nil {
+		t.Fatal(err)
+	}
+	if signed, err := time.Parse("20060102T150405Z", date); err != nil || time.Since(signed).Abs() > time.Minute {
+		t.Fatalf("New signed at %q: %v", date, err)
 	}
 }

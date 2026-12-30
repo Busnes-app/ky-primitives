@@ -112,7 +112,12 @@ jobs:
             -v "$PWD/.github/ci/s3.json:/etc/s3.json:ro" \
             mirror.gcr.io/chrislusf/seaweedfs:4.52@sha256:57877e32bb90073b37dc109b438ba66e84fd5ed9ced5f5c04f56444ef243ce59 \
             server -dir=/data -s3 -s3.port=8333 -s3.config=/etc/s3.json
-          for _ in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:8333 && exit 0; sleep 1; done
+          for _ in $(seq 60); do
+            # s3agecheck's test needs an existing bucket; the client test makes its own.
+            docker exec s3 sh -c 'echo "s3.bucket.create -name ky-primitives-ci" | weed shell' >/dev/null || true
+            docker exec s3 sh -c 'echo "s3.bucket.versioning -name ky-primitives-ci -enable" | weed shell' | grep -q 'set to Enabled' && exit 0
+            sleep 1
+          done
           docker logs s3; exit 1
       - name: Object/version transport contract
         env:
@@ -120,7 +125,7 @@ jobs:
           KY_TEST_S3_BUCKET: ky-primitives-ci
           KY_TEST_S3_ACCESS_KEY: ky-primitives-ci
           KY_TEST_S3_SECRET_KEY: ky-primitives-ci-fixture-secret
-        run: go test -race -count=1 -timeout=5m ./s3
+        run: go test -race -count=1 -timeout=5m ./s3 ./cmd/s3agecheck
 
   wasm:
     # cmd/pqwasm is the browser build of xwing and hybridsig. Run it under Node against the
