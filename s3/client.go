@@ -99,6 +99,22 @@ func New(cfg Config) (*Client, error) {
 	return &Client{endpoint: *u, bucket: cfg.Bucket, region: cfg.Region, accessKey: cfg.AccessKey, secretKey: cfg.SecretKey, http: client, now: time.Now}, nil
 }
 
+// NewWithClock is New with the signing clock replaced. It is for tests and for tools that check
+// how a provider treats old signatures (cmd/s3agecheck). A product must use New: a wrong clock
+// gets its requests refused, or accepted for longer than they should be. It is not a Config
+// field, so no product configuration can reach it. The clock may be called concurrently.
+func NewWithClock(cfg Config, now func() time.Time) (*Client, error) {
+	if now == nil {
+		return nil, ErrInvalid
+	}
+	c, err := New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	c.now = now
+	return c, nil
+}
+
 // Object describes logical S3 bytes, not a product's plaintext or accounting policy.
 // VersionID is opaque ("null" is a valid ID); empty means the provider supplied none.
 type Object struct {

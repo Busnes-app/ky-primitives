@@ -25,6 +25,8 @@ writer fences and provider replica/retention policy. `docs/S3.md` is the public 
   delayed-writer/erasure fence; these wire operations do not establish that protocol.
 - Errors contain locally selected operation/status data; credentials, provider messages,
   headers, URLs, keys and underlying transport errors stay out of error strings.
+- `NewWithClock` is for tests and tools (`cmd/s3agecheck`) only. Never add a clock to `Config`:
+  product configuration must not be able to date a signature.
 - Exact erasure always names a nonempty version ID, delete markers included. Prefix
   erasure requires a nonempty slash-terminated namespace. Callers fence writes first.
   Restart listing after each deletion batch; deleting a cursor can invalidate pagination.
@@ -40,7 +42,8 @@ fixtures; do not add a private per-product client or product storage policy here
 
 `go test -race -count=1 ./s3`, again with `GODEBUG=fips140=on`. The optional
 `TestS3VersionedIntegration` uses `KY_TEST_S3_*` against a disposable loopback server through
-a verified TLS proxy; CI supplies the pinned signature-checking/versioned fixture. It
+a verified TLS proxy, and so does `./cmd/s3agecheck`, the check that a provider refuses an upload
+signed 20 minutes ago; CI supplies the pinned signature-checking/versioned fixture. It
 checks 1,001 versions, markers, exact/prefix purge and wrong credentials. Root CI owns the
 full-module build, vet, race/FIPS, vulnerability and REUSE checks.
 
